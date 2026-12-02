@@ -10,9 +10,12 @@ on:
 permissions:
   contents: write
 
+# Separate queues per event type, and never cancel a push build: a push to
+# main or a tag produces a release, so it must run to the end. Only
+# superseded pull_request runs are cancelled.
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: build-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
