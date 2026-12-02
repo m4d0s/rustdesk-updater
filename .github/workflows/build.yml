@@ -6,6 +6,11 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Выпустить предрелиз v<версия>-pre.<номер запуска> из выбранной ветки'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -37,6 +42,18 @@ jobs:
           f=files/www/luci-static/resources/view/rustdesk-updater/general.js
           { echo '(function(){'; cat "$f"; echo '})'; } > /tmp/check.js
           node --check /tmp/check.js
+
+      - name: Changelog entry for the package version
+        run: |
+          ver=$(sed -n 's/^PKG_VERSION:=//p' Makefile)
+          rel=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
+          base="v${ver}"
+          [ "$rel" = "1" ] || base="v${ver}-r${rel}"
+          shellcheck -s sh .github/scripts/changelog-section.sh
+          if [ -z "$(sh .github/scripts/changelog-section.sh "$base")" ]; then
+            echo "::error file=CHANGELOG.md::Add a '## $base' section: it becomes the release description"
+            exit 1
+          fi
 
       - name: JSON syntax
         run: |
@@ -145,75 +162,130 @@ jobs:
           name: ${{ steps.out.outputs.name }}
           path: dist/*
 
+  # Releases are produced by the workflow itself:
+  #  - push to the default branch with a new PKG_VERSION/PKG_RELEASE
+  #    -> published release "v<version>" (latest), tag created automatically;
+  #    a push that does not change the version releases nothing;
+  #  - push of a tag "v*" -> published release for that tag
+  #    (the tag must match the version in the Makefile);
+  #  - "Run workflow" (workflow_dispatch) with "prerelease" ticked
+  #    -> prerelease "v<version>-pre.<run number>" from the chosen branch.
   release:
     needs: build
-    if: github.event_name == 'push'
+    if: >-
+      (github.event_name == 'push' &&
+        (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) ||
+      (github.event_name == 'workflow_dispatch' && inputs.prerelease)
     runs-on: ubuntu-latest
-    # One release update at a time per ref, so asset sets never mix.
+    # One release at a time for the whole repository.
     concurrency:
-      group: release-${{ github.ref }}
+      group: release
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v8
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Checksums
-        run: |
-          cd dist
-          cat ./*.sha256 > SHA256SUMS
-          rm ./*.sha256
-          ls -l
-
-      - name: Publish or update draft release
+      - name: Decide tag and release type
+        id: plan
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -e
           ver=$(sed -n 's/^PKG_VERSION:=//p' Makefile)
           rel=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
-          notes="Пакеты собраны из ${GITHUB_SHA::7} (${GITHUB_REF_NAME}). Пакеты не подписаны: для .apk используйте 'apk add --allow-untrusted <файл>', для .ipk — 'opkg install <файл>'."
+          [ -n "$ver" ] && [ -n "$rel" ] || { echo "::error::PKG_VERSION/PKG_RELEASE not found in Makefile"; exit 1; }
 
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            # A pushed tag publishes the release (and an existing draft for it).
+          # v1.4 for release 1, v1.4-r2 for later package releases of the same version.
+          base="v${ver}"
+          [ "$rel" = "1" ] || base="v${ver}-r${rel}"
+
+          prerelease=false
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="${base}-pre.${GITHUB_RUN_NUMBER}"
+            prerelease=true
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
             tag="$GITHUB_REF_NAME"
-            if gh release view "$tag" >/dev/null 2>&1; then
-              gh release upload "$tag" dist/* --clobber
-              gh release edit "$tag" --draft=false --title "$tag" --notes "$notes"
+            case "$tag" in
+              "$base"|"$base"-*) ;;
+              *)
+                echo "::error::Tag $tag does not match the package version $base from the Makefile"
+                exit 1
+                ;;
+            esac
+            case "$tag" in "$base"-*) prerelease=true ;; esac
+          else
+            tag="$base"
+          fi
+
+          skip=false
+          if [ "$GITHUB_REF_TYPE" != "tag" ] &&
+             gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null | grep -qx false; then
+            skip=true
+            echo "::notice::Release $tag already exists; bump PKG_VERSION or PKG_RELEASE in the Makefile to publish a new one."
+          fi
+
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "Release: $tag (prerelease=$prerelease, skip=$skip)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/download-artifact@v8
+        if: steps.plan.outputs.skip != 'true'
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        if: steps.plan.outputs.skip != 'true'
+        run: |
+          cd dist
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          ls -l
+
+      - name: Publish release
+        if: steps.plan.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          BASE: ${{ steps.plan.outputs.base }}
+          PRERELEASE: ${{ steps.plan.outputs.prerelease }}
+        run: |
+          set -e
+          # Release description: the "## <version>" section of CHANGELOG.md,
+          # then install instructions; GitHub appends the list of merged PRs.
+          sh .github/scripts/changelog-section.sh "$BASE" > notes.md
+          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section '## $BASE'"; exit 1; }
+          cat >> notes.md <<EOF
+
+          ## Установка
+
+          - OpenWrt 25.12 и новее: \`apk add --allow-untrusted luci-app-rustdesk-updater-*-openwrt-25.12.apk\`
+          - OpenWrt 24.10: \`opkg install luci-app-rustdesk-updater_*-openwrt-24.10.ipk\`
+
+          Пакеты не подписаны. Собраны из ${GITHUB_SHA::7}; контрольные суммы — в \`SHA256SUMS\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Existing release for a pushed tag (or a leftover draft): refresh files and publish it.
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --draft=false --title "$TAG" --prerelease="$PRERELEASE"
+          else
+            flags=""
+            if [ "$PRERELEASE" = "true" ]; then
+              flags="--prerelease --latest=false"
             else
-              gh release create "$tag" --title "$tag" --notes "$notes" dist/*
+              flags="--latest"
             fi
-            exit 0
+            # Creates the tag at this commit when it does not exist yet.
+            # shellcheck disable=SC2086
+            gh release create "$TAG" dist/* \
+              --title "$TAG" \
+              --target "$GITHUB_SHA" \
+              --notes-file notes.md \
+              --generate-notes \
+              $flags
           fi
 
-          # Branch pushes only refresh a DRAFT release; drafts are not public
-          # and do not create a tag until someone publishes them.
-          # main -> v<ver>; any other branch -> its own draft v<ver>-<branch>.
-          if [ "$GITHUB_REF_NAME" = "${{ github.event.repository.default_branch }}" ]; then
-            tag="v${ver}"
-          else
-            slug=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40)
-            tag="v${ver}-${slug}"
-          fi
-          title="${tag} (draft, ${ver}-r${rel})"
-
-          id=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq ".[] | select(.draft and (.tag_name == \"${tag}\" or (.name | startswith(\"${tag} (draft\")))) | .id" | head -n 1)
-
-          if [ -z "$id" ]; then
-            gh release create "$tag" --draft --title "$title" --notes "$notes" --target "$GITHUB_SHA" dist/*
-          else
-            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/$id" \
-              -f tag_name="$tag" -f name="$title" -f body="$notes" -f target_commitish="$GITHUB_SHA" >/dev/null
-            for a in $(gh api "repos/${GITHUB_REPOSITORY}/releases/$id/assets" --jq '.[].id'); do
-              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/$a"
-            done
-            for f in dist/*; do
-              gh api -X POST -H "Content-Type: application/octet-stream" \
-                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/$id/assets?name=$(basename "$f")" \
-                --input "$f" >/dev/null
-            done
-          fi
+          gh release view "$TAG" --json url,isPrerelease,assets \
+            --jq '"\(.url) prerelease=\(.isPrerelease) assets=\([.assets[].name])"' | tee -a "$GITHUB_STEP_SUMMARY"
