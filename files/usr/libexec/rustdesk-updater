@@ -38,6 +38,8 @@ trap 'exit 130' HUP INT TERM
 
 CURRENT=""
 RELAY=""
+BROKEN=0
+TAG=""
 VERSION=""
 EXPECTED=""
 URL=""
@@ -55,9 +57,10 @@ log() {
 	echo "$line"
 }
 
+# Prints X.Y.Z from "hbbs 1.1.14" (a "-N" build suffix is dropped).
 get_version() {
 	[ -x "$1" ] || return 1
-	"$1" --version 2>&1 | awk 'NR == 1 { print $2 }'
+	"$1" --version 2>&1 | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1
 }
 
 valid_version() {
@@ -155,11 +158,18 @@ detect_arch() {
 	ASSET="rustdesk-server-linux-${ARCH}.zip"
 }
 
-# Sets CURRENT/RELAY. Returns 1 on error, 2 if components are not installed
-# (including a half-removed pair where only one binary is left).
+any_binary_present() {
+	[ -e "$BIN_DIR/hbbs" ] || [ -e "$BIN_DIR/hbbr" ]
+}
+
+# Sets CURRENT/RELAY.
+# Returns 0 for a working pair, 2 if components are not installed
+# (including a half-removed pair where only one binary is left) and
+# 3 if the pair is damaged (version unreadable or hbbs/hbbr differ).
 read_installed_versions() {
 	CURRENT=""
 	RELAY=""
+	BROKEN_REASON=""
 
 	if [ ! -e "$BIN_DIR/hbbs" ] || [ ! -e "$BIN_DIR/hbbr" ]; then
 		return 2
@@ -169,23 +179,37 @@ read_installed_versions() {
 	RELAY="$(get_version "$BIN_DIR/hbbr")"
 
 	if ! valid_version "$CURRENT" || ! valid_version "$RELAY"; then
-		fail "Не удалось определить версии hbbs/hbbr"
-		return 1
+		BROKEN_REASON="не удалось определить версии hbbs/hbbr"
+		return 3
 	fi
 
 	if [ "$CURRENT" != "$RELAY" ]; then
-		fail "Версии hbbs и hbbr различаются"
-		return 1
+		BROKEN_REASON="версии hbbs ($CURRENT) и hbbr ($RELAY) различаются"
+		return 3
 	fi
 }
 
-# Same as read_installed_versions, but treats "not installed" as success
-# with empty CURRENT.
+# Like read_installed_versions, but a missing or damaged pair is not an
+# error: CURRENT stays empty (BROKEN=1 for a damaged one), so the caller
+# can install over it.
 read_installed_or_missing() {
 	local rc=0
+	BROKEN=0
 	read_installed_versions || rc=$?
-	[ "$rc" -eq 2 ] && return 0
-	return "$rc"
+
+	case "$rc" in
+		0) return 0 ;;
+		2) CURRENT=""; RELAY=""; return 0 ;;
+		3)
+			log WARN read_installed "Установка повреждена: $BROKEN_REASON"
+			BROKEN=1
+			CURRENT=""
+			RELAY=""
+			return 0
+			;;
+	esac
+
+	return 1
 }
 
 check_release() {
@@ -201,7 +225,7 @@ check_release() {
 			return 1
 		}
 
-	VERSION="$(jq -r '.tag_name // empty' "$WORK/release.json")"
+	TAG="$(jq -r '.tag_name // empty' "$WORK/release.json")"
 	digest="$(jq -r \
 		--arg name "$ASSET" \
 		'first(.assets[] | select(.name == $name) | .digest // empty)' \
@@ -211,10 +235,13 @@ check_release() {
 		'first(.assets[] | select(.name == $name) | .browser_download_url // empty)' \
 		"$WORK/release.json")"
 
-	VERSION="${VERSION#v}"
+	# Tags look like "1.1.14" or "1.1.11-1"; binaries report only X.Y.Z.
+	VERSION="${TAG#v}"
+	VERSION="${VERSION%%-*}"
 
-	if ! valid_version "$VERSION"; then
-		fail "GitHub вернул неверный номер версии"
+	if ! valid_version "$VERSION" ||
+	   ! echo "${TAG#v}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$'; then
+		fail "GitHub вернул неверный номер версии: ${TAG:-пусто}"
 		return 1
 	fi
 
@@ -288,6 +315,10 @@ save_current_backup() {
 
 	read_installed_versions || rc=$?
 	[ "$rc" -eq 2 ] && return 0
+	if [ "$rc" -eq 3 ]; then
+		log WARN save_current_backup "Резервная копия не создаётся: $BROKEN_REASON"
+		return 0
+	fi
 	[ "$rc" -eq 0 ] || return 1
 
 	dir="$BACKUPS/$CURRENT"
@@ -444,6 +475,11 @@ deploy_pair() {
 		had_old=1
 	fi
 
+	if ! need_space "$BIN_DIR" "$(($(file_kb "$STAGE/hbbs.new" "$STAGE/hbbr.new") + 512))"; then
+		fail "Недостаточно места в $BIN_DIR для установки"
+		return 1
+	fi
+
 	any_running && was_running=1
 
 	if ! stop_rustdesk; then
@@ -464,8 +500,19 @@ deploy_pair() {
 		verify_pair "$BIN_DIR/hbbs" "$BIN_DIR/hbbr" "$target" || ok=0
 	fi
 
+	# Keep the service state the user had: a running server must come back
+	# up (otherwise roll back); a stopped one stays stopped. A first install
+	# tries to start the service but does not fail if it stays down
+	# (for example, when it is disabled in RustDesk Server settings).
 	if [ "$ok" = "1" ]; then
-		start_rustdesk || ok=0
+		if [ "$was_running" = "1" ]; then
+			start_rustdesk || ok=0
+		elif [ "$had_old" != "1" ]; then
+			start_rustdesk ||
+				log WARN deploy_pair "Служба RustDesk Server не запустилась; проверьте её настройки"
+		else
+			log INFO deploy_pair "Служба была остановлена и остаётся остановленной"
+		fi
 	fi
 
 	if [ "$ok" = "1" ]; then
@@ -489,11 +536,13 @@ deploy_pair() {
 
 	stop_rustdesk >/dev/null 2>&1
 
-	if start_rustdesk; then
-		log INFO deploy_pair "Прежняя версия восстановлена, процессы работают"
-	elif [ "$was_running" = "1" ]; then
-		restore_ok=0
-		log ERROR deploy_pair "Процессы RustDesk не запущены"
+	if [ "$was_running" = "1" ]; then
+		if start_rustdesk; then
+			log INFO deploy_pair "Прежняя версия восстановлена, процессы работают"
+		else
+			restore_ok=0
+			log ERROR deploy_pair "Процессы RustDesk не запущены"
+		fi
 	fi
 
 	if [ "$restore_ok" = "1" ]; then
@@ -512,6 +561,11 @@ do_check() {
 	log INFO do_check "Установленная версия: ${CURRENT:-нет}"
 	log INFO do_check "Последняя версия GitHub: $VERSION ($ASSET)"
 	log INFO do_check "SHA256: $EXPECTED"
+
+	if [ "$BROKEN" = "1" ]; then
+		write_state "broken" "Установка повреждена ($BROKEN_REASON); установите версию $VERSION заново или откатитесь"
+		return 0
+	fi
 
 	if [ -z "$CURRENT" ]; then
 		write_state "not_installed" "Компоненты не установлены; доступна версия $VERSION"
@@ -661,6 +715,12 @@ do_auto() {
 	check_release || return 1
 	read_installed_or_missing || return 1
 
+	if [ "$BROKEN" = "1" ]; then
+		write_state "broken" "Установка повреждена ($BROKEN_REASON); автоматическая установка пропущена"
+		log WARN do_auto "Установка повреждена; автоматическая установка пропущена"
+		return 0
+	fi
+
 	if [ -z "$CURRENT" ]; then
 		write_state "not_installed" "Компоненты не установлены; автоматическая установка пропущена"
 		log INFO do_auto "Компоненты не установлены; автоматическая установка пропущена"
@@ -751,11 +811,17 @@ do_delete() {
 		return 0
 	fi
 
-	[ "$rc" -eq 0 ] || return 1
-
-	log INFO do_delete "Удаление компонентов версии $CURRENT"
-
-	save_current_backup "Удаление компонентов версии $CURRENT" || return 1
+	if [ "$rc" -eq 3 ]; then
+		# A damaged pair cannot be backed up, but it must still be removable.
+		log WARN do_delete "Удаление повреждённой установки без резервной копии: $BROKEN_REASON"
+		CURRENT=""
+		RELAY=""
+	elif [ "$rc" -eq 0 ]; then
+		log INFO do_delete "Удаление компонентов версии $CURRENT"
+		save_current_backup "Удаление компонентов версии $CURRENT" || return 1
+	else
+		return 1
+	fi
 
 	if ! stop_rustdesk; then
 		fail "Не удалось остановить RustDesk Server; удаление отменено"
@@ -767,8 +833,13 @@ do_delete() {
 		return 1
 	}
 
-	write_state "deleted" "Компоненты версии $CURRENT удалены (резервная копия сохранена)"
-	log INFO do_delete "Компоненты версии $CURRENT удалены"
+	if [ -n "$CURRENT" ]; then
+		write_state "deleted" "Компоненты версии $CURRENT удалены (резервная копия сохранена)"
+		log INFO do_delete "Компоненты версии $CURRENT удалены"
+	else
+		write_state "deleted" "Повреждённые компоненты удалены"
+		log INFO do_delete "Повреждённые компоненты удалены"
+	fi
 
 	return 0
 }
