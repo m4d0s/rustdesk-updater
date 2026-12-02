@@ -1,0 +1,216 @@
+name: Build packages
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ShellCheck
+        run: |
+          shellcheck -s sh -S warning \
+            files/usr/libexec/rustdesk-updater \
+            files/usr/libexec/rustdesk-updater-auto \
+            files/usr/libexec/rustdesk-updater-schedule \
+            files/etc/init.d/rustdesk-updater \
+            files/etc/uci-defaults/90-luci-rustdesk-updater
+
+      - name: JavaScript syntax
+        run: |
+          f=files/www/luci-static/resources/view/rustdesk-updater/general.js
+          { echo '(function(){'; cat "$f"; echo '})'; } > /tmp/check.js
+          node --check /tmp/check.js
+
+      - name: JSON syntax
+        run: |
+          for f in $(find files -name '*.json'); do
+            jq empty "$f" || { echo "::error file=$f::invalid JSON"; exit 1; }
+          done
+
+  build:
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # OpenWrt 25.12+ uses apk packages
+          - release: '25.12'
+            format: apk
+          # OpenWrt 24.10 uses opkg (.ipk)
+          - release: '24.10'
+            format: ipk
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Find SDK
+        id: sdk
+        run: |
+          set -e
+          base=https://downloads.openwrt.org/releases
+          ver=$(curl -fsSL "$base/" | grep -oE "${{ matrix.release }}\.[0-9]+/" | tr -d / | sort -V | tail -n 1)
+          [ -n "$ver" ] || { echo "::error::OpenWrt ${{ matrix.release }}.x not found"; exit 1; }
+          url="$base/$ver/targets/x86/64"
+          file=$(curl -fsSL "$url/" | grep -oE 'openwrt-sdk-[^"<>]+\.tar\.(zst|xz)' | head -n 1)
+          [ -n "$file" ] || { echo "::error::SDK for $ver not found"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "url=$url/$file" >> "$GITHUB_OUTPUT"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.sdk.outputs.file }}
+          key: sdk-${{ steps.sdk.outputs.file }}
+
+      - name: Unpack SDK
+        run: |
+          set -e
+          [ -f "${{ steps.sdk.outputs.file }}" ] || curl -fsSL -o "${{ steps.sdk.outputs.file }}" "${{ steps.sdk.outputs.url }}"
+          mkdir sdk
+          tar -xf "${{ steps.sdk.outputs.file }}" -C sdk --strip-components=1
+
+      - name: Prepare feeds
+        working-directory: sdk
+        run: |
+          set -e
+          ./scripts/feeds update -a >/dev/null
+          ./scripts/feeds install -a >/dev/null
+          mkdir -p package/luci-app-rustdesk-updater
+          cp -r ../src/Makefile ../src/LICENSE ../src/files package/luci-app-rustdesk-updater/
+          make defconfig >/dev/null
+          echo 'CONFIG_PACKAGE_luci-app-rustdesk-updater=m' >> .config
+          make defconfig >/dev/null
+          grep -q '^CONFIG_PACKAGE_luci-app-rustdesk-updater=m' .config || {
+            echo "::error::luci-app-rustdesk-updater cannot be selected (missing dependencies?)"
+            exit 1
+          }
+
+      - name: Build package
+        working-directory: sdk
+        run: |
+          set -e
+          make package/luci-app-rustdesk-updater/compile -j"$(nproc)" V=s > build.log 2>&1 || {
+            tail -n 80 build.log
+            echo "::error::package build failed"
+            exit 1
+          }
+          pkg=$(find bin -name 'luci-app-rustdesk-updater*.${{ matrix.format }}' | head -n 1)
+          [ -n "$pkg" ] || { echo "::error::built package not found"; exit 1; }
+          mkdir -p ../dist
+          cp "$pkg" ../dist/
+          ls -l ../dist
+
+      - name: Rename for release
+        id: out
+        run: |
+          set -e
+          cd dist
+          f=$(ls)
+          case "$f" in
+            *.apk) new="${f%.apk}-openwrt-${{ matrix.release }}.apk" ;;
+            *.ipk) new="${f%.ipk}-openwrt-${{ matrix.release }}.ipk" ;;
+          esac
+          mv "$f" "$new"
+          sha256sum "$new" > "$new.sha256"
+          echo "name=$new" >> "$GITHUB_OUTPUT"
+          {
+            echo "### OpenWrt ${{ steps.sdk.outputs.version }} (${{ matrix.format }})"
+            echo '```'
+            cat "$new.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.out.outputs.name }}
+          path: dist/*
+
+  release:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # One release update at a time per ref, so asset sets never mix.
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          ls -l
+
+      - name: Publish or update draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          ver=$(sed -n 's/^PKG_VERSION:=//p' Makefile)
+          rel=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
+          notes="Пакеты собраны из ${GITHUB_SHA::7} (${GITHUB_REF_NAME}). Пакеты не подписаны: для .apk используйте 'apk add --allow-untrusted <файл>', для .ipk — 'opkg install <файл>'."
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            # A pushed tag publishes the release (and an existing draft for it).
+            tag="$GITHUB_REF_NAME"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" dist/* --clobber
+              gh release edit "$tag" --draft=false --title "$tag" --notes "$notes"
+            else
+              gh release create "$tag" --title "$tag" --notes "$notes" dist/*
+            fi
+            exit 0
+          fi
+
+          # Branch pushes only refresh a DRAFT release; drafts are not public
+          # and do not create a tag until someone publishes them.
+          # main -> v<ver>; any other branch -> its own draft v<ver>-<branch>.
+          if [ "$GITHUB_REF_NAME" = "${{ github.event.repository.default_branch }}" ]; then
+            tag="v${ver}"
+          else
+            slug=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40)
+            tag="v${ver}-${slug}"
+          fi
+          title="${tag} (draft, ${ver}-r${rel})"
+
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.draft and .tag_name == \"${tag}\") | .id" | head -n 1)
+
+          if [ -z "$id" ]; then
+            gh release create "$tag" --draft --title "$title" --notes "$notes" --target "$GITHUB_SHA" dist/*
+          else
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/$id" \
+              -f name="$title" -f body="$notes" -f target_commitish="$GITHUB_SHA" >/dev/null
+            for a in $(gh api "repos/${GITHUB_REPOSITORY}/releases/$id/assets" --jq '.[].id'); do
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/$a"
+            done
+            for f in dist/*; do
+              gh api -X POST -H "Content-Type: application/octet-stream" \
+                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/$id/assets?name=$(basename "$f")" \
+                --input "$f" >/dev/null
+            done
+          fi

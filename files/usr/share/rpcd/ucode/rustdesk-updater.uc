@@ -1,12 +1,14 @@
 #!/usr/bin/env ucode
 'use strict';
 
-import { popen, access } from 'fs';
+import { popen, access, readfile } from 'fs';
 
 const BASE = '/opt/rustdesk-updater';
 const BACKUPS = BASE + '/backups';
+const LOGS = BASE + '/logs';
+const STATE = BASE + '/last-check.json';
+const LOCK = '/var/lock/rustdesk-updater.lock';
 const UPDATER = '/usr/libexec/rustdesk-updater';
-const SCHEDULE = '/usr/libexec/rustdesk-updater-schedule';
 
 /*
  * Выполняет команду и отдельно получает её код завершения.
@@ -30,15 +32,8 @@ function execute(cmd) {
 
 	raw = trim(raw);
 
-	let marker = split(raw, '\n');
-	if (!length(marker))
-		return {
-			success: false,
-			output: 'Не удалось получить результат команды',
-			exit_code: -1
-		};
-
-	let last = marker[length(marker) - 1];
+	let lines = split(raw, '\n');
+	let last = lines[length(lines) - 1];
 
 	if (!match(last, /^__RUSTDESK_RC__[0-9]+$/))
 		return {
@@ -47,8 +42,8 @@ function execute(cmd) {
 			exit_code: -1
 		};
 
-	let code = int(replace(last, /^__RUSTDESK_RC__/, ''));
-	let output = replace(raw, '\n' + last, '');
+	let code = int(substr(last, length('__RUSTDESK_RC__')));
+	let output = join('\n', slice(lines, 0, length(lines) - 1));
 
 	return {
 		success: code == 0,
@@ -63,66 +58,110 @@ function shellquote(value) {
 
 function validDate(value) {
 	return type(value) == 'string' &&
-		match(value, /^[0-9]{8}$/);
+		match(value, /^[0-9]{8}$/) != null;
 }
 
 function validVersion(value) {
 	return type(value) == 'string' &&
-		match(value, /^[0-9]+\.[0-9]+\.[0-9]+$/);
+		match(value, /^[0-9]+\.[0-9]+\.[0-9]+$/) != null;
 }
 
-function configValue(option, fallback) {
-	let result = execute(
-		'uci -q get rustdesk-updater.main.' + option
-	);
+function readState() {
+	let raw = readfile(STATE);
 
-	return result.success && result.output != '' ?
-		result.output : fallback;
+	if (!raw)
+		return {};
+
+	let data = null;
+
+	try {
+		data = json(raw);
+	}
+	catch (e) {
+		data = null;
+	}
+
+	return type(data) == 'object' ? data : {};
 }
 
-function stateValue(key, fallback) {
-	const allowed = [
-		'checked_at',
-		'hbbs_version',
-		'hbbr_version',
-		'latest_version',
-		'sha256',
-		'status',
-		'message'
-	];
+function stateValue(state, key, fallback) {
+	let value = state[key];
 
-	if (index(allowed, key) < 0)
-		return fallback;
-
-	let result = execute(
-		"jq -r '." + key + " // empty' " +
-		shellquote(BASE + '/last-check.json') +
-		' 2>/dev/null'
-	);
-
-	return result.success && result.output != '' ?
-		result.output : fallback;
+	return (type(value) == 'string' && value != '') ? value : fallback;
 }
 
+/* Возвращает номер версии (X.Y.Z) из вывода "hbbs 1.1.14" или null. */
 function binaryVersion(path) {
 	if (!access(path))
-		return 'не найден';
+		return { version: null, text: 'не найден' };
 
-	let result = execute(shellquote(path) + ' --version 2>&1');
+	let result = execute(shellquote(path) + ' --version 2>&1 | head -n 1');
+	let found = match(result.output ?? '', /[0-9]+\.[0-9]+\.[0-9]+/);
 
-	return result.output || (
-		result.success ? 'неизвестно' : 'ошибка получения версии'
-	);
+	if (found)
+		return { version: found[0], text: found[0] };
+
+	return {
+		version: null,
+		text: result.output || (result.success ? 'неизвестно' : 'ошибка получения версии')
+	};
 }
 
-function background(cmd) {
+function binarySha256(path) {
+	if (!access(path))
+		return '—';
+
+	let result = execute('sha256sum ' + shellquote(path) + ' 2>/dev/null');
+
+	if (!result.success || result.output == '')
+		return '—';
+
+	return split(result.output, ' ')[0] ?? '—';
+}
+
+function isBusy() {
+	if (!access(LOCK))
+		return false;
+
+	return !execute('flock -n ' + shellquote(LOCK) + ' true 2>/dev/null').success;
+}
+
+function background(args) {
+	if (isBusy())
+		return {
+			success: false,
+			busy: true,
+			output: 'Обновление или откат уже выполняется'
+		};
+
 	let result = execute(
-		'nohup ' + cmd +
+		'nohup ' + shellquote(UPDATER) + ' ' + args +
 		' >/dev/null 2>&1 </dev/null &'
 	);
 
 	return result;
 }
+
+function backgroundResult(args, startedMessage) {
+	let result = background(args);
+
+	return {
+		success: result.success,
+		busy: result.busy ?? false,
+		output: result.success ? startedMessage : result.output
+	};
+}
+
+/* Список корректных резервных копий в порядке убывания версии. */
+const BACKUP_LIST =
+	'for d in ' + shellquote(BACKUPS) + '/*/; do ' +
+	'[ -d "$d" ] || continue; ' +
+	'v=${d%/}; v=${v##*/}; ' +
+	'echo "$v" | grep -Eq "^[0-9]+\\.[0-9]+\\.[0-9]+$" || continue; ' +
+	'[ "$(cat "$d/version" 2>/dev/null)" = "$v" ] || continue; ' +
+	'[ -s "$d/hbbs" ] && [ -s "$d/hbbr" ] || continue; ';
+
+const VERSION_SORT = ' | sort -t. -k1,1nr -k2,2nr -k3,3nr';
 
 function backupExists(version) {
 	if (!validVersion(version))
@@ -133,47 +172,59 @@ function backupExists(version) {
 	return execute(
 		'[ -s ' + shellquote(dir + '/hbbs') + ' ] && ' +
 		'[ -s ' + shellquote(dir + '/hbbr') + ' ] && ' +
-		'[ -s ' + shellquote(dir + '/hbbs.sha256') + ' ] && ' +
-		'[ -s ' + shellquote(dir + '/hbbr.sha256') + ' ] && ' +
 		'[ "$(cat ' + shellquote(dir + '/version') +
 		' 2>/dev/null)" = ' + shellquote(version) + ' ] && ' +
 		'h1=$(sha256sum ' + shellquote(dir + '/hbbs') + ') && ' +
 		'h1=${h1%% *} && ' +
 		'h2=$(sha256sum ' + shellquote(dir + '/hbbr') + ') && ' +
 		'h2=${h2%% *} && ' +
-		'[ "$h1" = "$(cat ' + shellquote(dir + '/hbbs.sha256') + ')" ] && ' +
-		'[ "$h2" = "$(cat ' + shellquote(dir + '/hbbr.sha256') + ')" ]'
+		'[ "$h1" = "$(cat ' + shellquote(dir + '/hbbs.sha256') + ' 2>/dev/null)" ] && ' +
+		'[ "$h2" = "$(cat ' + shellquote(dir + '/hbbr.sha256') + ' 2>/dev/null)" ]'
 	).success;
 }
 
 const methods = {
+	is_busy: {
+		call: function() {
+			return { busy: isBusy() };
+		}
+	},
+
 	get_status: {
 		call: function() {
 			let hbbs = execute('pidof hbbs');
 			let hbbr = execute('pidof hbbr');
+			let state = readState();
+			let vs = binaryVersion('/usr/bin/hbbs');
+			let vr = binaryVersion('/usr/bin/hbbr');
+			let hbbsRunning = hbbs.success && hbbs.output != '';
+			let hbbrRunning = hbbr.success && hbbr.output != '';
+			let mismatch = vs.version != null && vr.version != null &&
+				vs.version != vr.version;
 
 			return {
-				hbbs_version: binaryVersion('/usr/bin/hbbs'),
-				hbbr_version: binaryVersion('/usr/bin/hbbr'),
-				hbbs_running: hbbs.success && hbbs.output != '',
-				hbbr_running: hbbr.success && hbbr.output != '',
-				running: hbbs.success && hbbs.output != '' &&
-					hbbr.success && hbbr.output != '',
+				/* Чистые номера версий (X.Y.Z) или пустая строка. */
+				hbbs_version: vs.version ?? '',
+				hbbr_version: vr.version ?? '',
+				/* Текст для отображения (версия или причина ошибки). */
+				hbbs_version_text: vs.text,
+				hbbr_version_text: vr.text,
+				/* Пара считается установленной только при одинаковых версиях. */
+				installed: vs.version != null && vs.version == vr.version,
+				mismatch: mismatch,
+				hbbs_sha256: binarySha256('/usr/bin/hbbs'),
+				hbbr_sha256: binarySha256('/usr/bin/hbbr'),
+				hbbs_running: hbbsRunning,
+				hbbr_running: hbbrRunning,
+				running: hbbsRunning && hbbrRunning,
+				busy: isBusy(),
 
-				last_check_time: stateValue('checked_at', 'Проверок пока нет'),
-				last_check_hbbs: stateValue('hbbs_version', '—'),
-				last_check_hbbr: stateValue('hbbr_version', '—'),
-				latest_version: stateValue('latest_version', '—'),
-				last_check_sha256: stateValue('sha256', '—'),
-				last_check_status: stateValue('status', 'unknown'),
-				last_check_message: stateValue('message', '—'),
-
-				enabled: configValue('enabled', '1'),
-				auto_update: configValue('auto_update', '1'),
-				frequency: configValue('frequency', 'daily'),
-				hour: configValue('hour', '3'),
-				minute: configValue('minute', '0'),
-				weekday: configValue('weekday', '1')
+				last_check_time: stateValue(state, 'checked_at', 'Проверок пока нет'),
+				last_check_status: stateValue(state, 'status', 'unknown'),
+				last_check_message: stateValue(state, 'message', '—'),
+				latest_version: stateValue(state, 'latest_version', ''),
+				latest_sha256: stateValue(state, 'sha256', ''),
+				arch: stateValue(state, 'arch', '')
 			};
 		}
 	},
@@ -181,13 +232,7 @@ const methods = {
 	get_backups: {
 		call: function() {
 			let result = execute(
-				'for d in ' + shellquote(BACKUPS) + '/*/; do ' +
-				'[ -d "$d" ] || continue; ' +
-				'v=${d%/}; v=${v##*/}; ' +
-				'case "$v" in ""|*[!0-9.]*) continue;; esac; ' +
-				'[ -s "$d/hbbs" ] && [ -s "$d/hbbr" ] || continue; ' +
-				'[ "$(cat "$d/version" 2>/dev/null)" = "$v" ] || continue; ' +
-				'echo "$v"; done | sort -Vr | head -n 3'
+				BACKUP_LIST + 'echo "$v"; done' + VERSION_SORT
 			);
 
 			return {
@@ -200,18 +245,14 @@ const methods = {
 	get_backups_details: {
 		call: function() {
 			let result = execute(
-				'for d in ' + shellquote(BACKUPS) + '/*/; do ' +
-				'[ -d "$d" ] || continue; ' +
-				'v=${d%/}; v=${v##*/}; ' +
-				'case "$v" in ""|*[!0-9.]*) continue;; esac; ' +
-				'[ "$(cat "$d/version" 2>/dev/null)" = "$v" ] || continue; ' +
-				'[ -s "$d/hbbs" ] && [ -s "$d/hbbr" ] || continue; ' +
+				BACKUP_LIST +
 				'h1=$(sha256sum "$d/hbbs") || continue; h1=${h1%% *}; ' +
 				'h2=$(sha256sum "$d/hbbr") || continue; h2=${h2%% *}; ' +
 				'e1=$(cat "$d/hbbs.sha256" 2>/dev/null) || continue; ' +
 				'e2=$(cat "$d/hbbr.sha256" 2>/dev/null) || continue; ' +
 				'[ "$h1" = "$e1" ] && [ "$h2" = "$e2" ] || continue; ' +
-				'echo "$v|$h1|$h2"; done | sort -r'
+				'c=$(head -n 1 "$d/comment" 2>/dev/null | tr "|" "/"); ' +
+				'echo "$v|$h1|$h2|$c"; done' + VERSION_SORT
 			);
 
 			return {
@@ -230,6 +271,13 @@ const methods = {
 			let action = req.args?.action;
 
 			if (action == 'check') {
+				if (isBusy())
+					return {
+						success: false,
+						busy: true,
+						output: 'Обновление или откат уже выполняется'
+					};
+
 				let result = execute(
 					shellquote(UPDATER) + ' check 2>&1'
 				);
@@ -241,22 +289,32 @@ const methods = {
 				};
 			}
 
-			if (action == 'update') {
-				let result = background(
-					shellquote(UPDATER) + ' update'
-				);
+			if (action == 'update')
+				return backgroundResult('update', 'Обновление запущено');
 
-				return {
-					success: result.success,
-					output: result.success ?
-						'Обновление запущено' : result.output
-				};
-			}
+			if (action == 'reinstall')
+				return backgroundResult('reinstall', 'Переустановка запущена');
+
+			if (action == 'delete')
+				return backgroundResult('delete', 'Удаление компонентов запущено');
 
 			return {
 				success: false,
 				output: 'Недопустимое действие'
 			};
+		}
+	},
+
+	/* Оставлены для совместимости с интерфейсом 1.2. */
+	delete_components: {
+		call: function() {
+			return backgroundResult('delete', 'Удаление компонентов запущено');
+		}
+	},
+
+	reinstall: {
+		call: function() {
+			return backgroundResult('reinstall', 'Переустановка запущена');
 		}
 	},
 
@@ -280,17 +338,10 @@ const methods = {
 					output: 'Резервная копия не найдена или повреждена'
 				};
 
-			let result = background(
-				shellquote(UPDATER) + ' rollback ' +
-				shellquote(version)
+			return backgroundResult(
+				'rollback ' + shellquote(version),
+				'Откат на версию ' + version + ' запущен'
 			);
-
-			return {
-				success: result.success,
-				output: result.success ?
-					'Откат на версию ' + version + ' запущен' :
-					result.output
-			};
 		}
 	},
 
@@ -308,7 +359,7 @@ const methods = {
 					output: 'Неверная дата'
 				};
 
-			let path = BASE + '/updater' + date + '.log';
+			let path = LOGS + '/updater' + date + '.log';
 
 			if (!access(path))
 				return {
@@ -328,8 +379,24 @@ const methods = {
 		}
 	},
 
+	list_logs: {
+		call: function() {
+			let result = execute(
+				'for f in ' + shellquote(LOGS) + '/updater*.log; do ' +
+				'[ -f "$f" ] || continue; ' +
+				'b=${f##*/}; b=${b#updater}; b=${b%.log}; ' +
+				'case "$b" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) echo "$b";; esac; ' +
+				'done | sort -r'
+			);
+
+			return {
+				success: result.success,
+				output: result.output
+			};
+		}
+	}
 };
 
 return {
-        'luci.rustdesk-updater': methods
+	'luci.rustdesk-updater': methods
 };

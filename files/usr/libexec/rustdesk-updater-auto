@@ -1,2 +1,3 @@
 #!/bin/sh
-exec /usr/libexec/rustdesk-updater auto
+# Called from cron. Output goes to the updater's own log file.
+exec /usr/libexec/rustdesk-updater auto >/dev/null 2>&1
