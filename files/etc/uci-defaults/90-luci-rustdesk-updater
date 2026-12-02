@@ -16,7 +16,7 @@ fi
 
 uci -q delete rustdesk-updater.main.enabled
 uci -q delete rustdesk-updater.main.auto_update
-uci commit rustdesk-updater
+uci commit rustdesk-updater || exit 1
 
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
 exit 0

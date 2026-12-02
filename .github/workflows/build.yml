@@ -146,6 +146,10 @@ jobs:
     needs: build
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    # One release update at a time per ref, so asset sets never mix.
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
 
@@ -168,20 +172,31 @@ jobs:
           set -e
           ver=$(sed -n 's/^PKG_VERSION:=//p' Makefile)
           rel=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
-          tag="v${ver}"
           notes="Пакеты собраны из ${GITHUB_SHA::7} (${GITHUB_REF_NAME}). Пакеты не подписаны: для .apk используйте 'apk add --allow-untrusted <файл>', для .ipk — 'opkg install <файл>'."
 
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            # A pushed tag publishes the release.
-            gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-              gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "$notes"
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            # A pushed tag publishes the release (and an existing draft for it).
+            tag="$GITHUB_REF_NAME"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              gh release upload "$tag" dist/* --clobber
+              gh release edit "$tag" --draft=false --title "$tag" --notes "$notes"
+            else
+              gh release create "$tag" --title "$tag" --notes "$notes" dist/*
+            fi
             exit 0
           fi
 
           # Branch pushes only refresh a DRAFT release; drafts are not public
           # and do not create a tag until someone publishes them.
+          # main -> v<ver>; any other branch -> its own draft v<ver>-<branch>.
+          if [ "$GITHUB_REF_NAME" = "${{ github.event.repository.default_branch }}" ]; then
+            tag="v${ver}"
+          else
+            slug=$(printf '%s' "$GITHUB_REF_NAME" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-40)
+            tag="v${ver}-${slug}"
+          fi
           title="${tag} (draft, ${ver}-r${rel})"
+
           id=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
             --jq ".[] | select(.draft and .tag_name == \"${tag}\") | .id" | head -n 1)
 
@@ -193,5 +208,9 @@ jobs:
             for a in $(gh api "repos/${GITHUB_REPOSITORY}/releases/$id/assets" --jq '.[].id'); do
               gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/$a"
             done
-            gh release upload "$tag" dist/* --clobber
+            for f in dist/*; do
+              gh api -X POST -H "Content-Type: application/octet-stream" \
+                "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/$id/assets?name=$(basename "$f")" \
+                --input "$f" >/dev/null
+            done
           fi

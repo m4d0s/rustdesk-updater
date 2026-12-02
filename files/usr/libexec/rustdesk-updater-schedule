@@ -3,7 +3,7 @@
 CONFIG="rustdesk-updater.main"
 CRONTAB="/etc/crontabs/root"
 MARKER="# rustdesk-updater"
-LOCK="/tmp/rustdesk-updater-schedule.lock"
+LOCK="/var/lock/rustdesk-updater-schedule.lock"
 
 log() {
 	logger -t rustdesk-updater-schedule "$*"

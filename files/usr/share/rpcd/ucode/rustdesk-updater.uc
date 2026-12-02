@@ -7,7 +7,7 @@ const BASE = '/opt/rustdesk-updater';
 const BACKUPS = BASE + '/backups';
 const LOGS = BASE + '/logs';
 const STATE = BASE + '/last-check.json';
-const LOCK = '/tmp/rustdesk-updater.lock';
+const LOCK = '/var/lock/rustdesk-updater.lock';
 const UPDATER = '/usr/libexec/rustdesk-updater';
 
 /*
@@ -199,6 +199,8 @@ const methods = {
 			let vr = binaryVersion('/usr/bin/hbbr');
 			let hbbsRunning = hbbs.success && hbbs.output != '';
 			let hbbrRunning = hbbr.success && hbbr.output != '';
+			let mismatch = vs.version != null && vr.version != null &&
+				vs.version != vr.version;
 
 			return {
 				/* Чистые номера версий (X.Y.Z) или пустая строка. */
@@ -207,7 +209,9 @@ const methods = {
 				/* Текст для отображения (версия или причина ошибки). */
 				hbbs_version_text: vs.text,
 				hbbr_version_text: vr.text,
-				installed: vs.version != null && vr.version != null,
+				/* Пара считается установленной только при одинаковых версиях. */
+				installed: vs.version != null && vs.version == vr.version,
+				mismatch: mismatch,
 				hbbs_sha256: binarySha256('/usr/bin/hbbs'),
 				hbbr_sha256: binarySha256('/usr/bin/hbbr'),
 				hbbs_running: hbbsRunning,

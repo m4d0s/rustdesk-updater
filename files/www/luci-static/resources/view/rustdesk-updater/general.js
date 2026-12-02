@@ -51,7 +51,8 @@ var callIsBusy = rpc.declare({
 
 var VERSION_RE = /^\d+\.\d+\.\d+$/;
 var POLL_INTERVAL = 1500;
-var POLL_TIMEOUT = 600000;
+/* Дольше максимального времени работы скрипта (загрузка до ~13 минут). */
+var POLL_TIMEOUT = 1200000;
 
 function notify(message, type) {
 	var el = E('div', {
@@ -232,7 +233,12 @@ function renderStatus(container, status) {
 	actions.appendChild(makeButton(_('Проверить обновления'), 'check', 'btn rdu-btn-primary'));
 	actions.appendChild(makeButton(updateButtonLabel(status), 'update', 'btn rdu-btn-primary cbi-button-action'));
 
-	if (status.installed)
+	if (status.mismatch)
+		boxEl.appendChild(E('p', { 'class': 'error' }, [
+			_('Версии hbbs и hbbr различаются. Восстановите пару откатом на резервную копию или установите последнюю версию заново.')
+		]));
+
+	if (status.installed || status.mismatch)
 		actions.appendChild(makeButton(_('Удалить компоненты'), 'delete', 'btn rdu-btn-delete'));
 
 	boxEl.appendChild(actions);
@@ -551,6 +557,12 @@ return view.extend({
 				followLatest = true;
 
 				return start().then(function(result) {
+					if (result && result.busy) {
+						notify(result.output, 'error');
+						/* Задачу уже выполняет кто-то другой — следим за ней. */
+						return waitForCompletion(function() {});
+					}
+
 					if (!result || !result.success) {
 						notify((result && result.output) || _('Не удалось запустить задачу'), 'error');
 						return;
@@ -590,6 +602,11 @@ return view.extend({
 					setBusy(true);
 
 					callAction('check').then(function(result) {
+						if (result && result.busy) {
+							notify(result.output, 'error');
+							return waitForCompletion(function() {});
+						}
+
 						return refreshAll().then(function() {
 							if (!result || !result.success) {
 								notify((result && result.output) || _('Проверка обновлений не удалась'), 'error');

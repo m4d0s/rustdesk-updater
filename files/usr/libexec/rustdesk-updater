@@ -10,7 +10,7 @@ LOGS="$ROOT/logs"
 WORK="/tmp/rustdesk-updater"
 STATE="$ROOT/last-check.json"
 LOG="$LOGS/updater$(date +%Y%m%d).log"
-LOCK="/tmp/rustdesk-updater.lock"
+LOCK="/var/lock/rustdesk-updater.lock"
 
 BIN_DIR="/usr/bin"
 INIT="/etc/init.d/rustdesk-server"
@@ -21,7 +21,7 @@ KEEP_LOGS=30
 MIN_WORK_KB=40960
 
 umask 022
-mkdir -p "$ROOT" "$BACKUPS" "$LOGS" "$WORK" || exit 1
+mkdir -p "$ROOT" "$BACKUPS" "$LOGS" "$WORK" /var/lock || exit 1
 
 exec 9>"$LOCK"
 flock -n 9 || {
@@ -155,12 +155,13 @@ detect_arch() {
 	ASSET="rustdesk-server-linux-${ARCH}.zip"
 }
 
-# Sets CURRENT/RELAY. Returns 1 on error, 2 if components are not installed.
+# Sets CURRENT/RELAY. Returns 1 on error, 2 if components are not installed
+# (including a half-removed pair where only one binary is left).
 read_installed_versions() {
 	CURRENT=""
 	RELAY=""
 
-	if [ ! -e "$BIN_DIR/hbbs" ] && [ ! -e "$BIN_DIR/hbbr" ]; then
+	if [ ! -e "$BIN_DIR/hbbs" ] || [ ! -e "$BIN_DIR/hbbr" ]; then
 		return 2
 	fi
 
@@ -570,7 +571,7 @@ install_release() {
 	write_state "updating" "Загрузка версии $VERSION"
 	log INFO install_release "Загрузка $ASSET версии $VERSION"
 
-	curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
+	curl -fsSL --retry 2 --connect-timeout 15 --max-time 240 \
 		"$URL" -o "$WORK/$ASSET" || {
 			fail "Не удалось загрузить архив"
 			return 1
@@ -743,6 +744,8 @@ do_delete() {
 	read_installed_versions || rc=$?
 
 	if [ "$rc" -eq 2 ]; then
+		stop_rustdesk >/dev/null 2>&1
+		rm -f "$BIN_DIR/hbbs" "$BIN_DIR/hbbr"
 		write_state "not_installed" "Компоненты уже удалены"
 		log INFO do_delete "Компоненты уже удалены"
 		return 0
