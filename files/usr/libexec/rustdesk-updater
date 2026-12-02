@@ -1,7 +1,8 @@
 #!/bin/sh
+# shellcheck disable=SC3043  # busybox ash supports "local"
 
 API="https://api.github.com/repos/rustdesk/rustdesk-server/releases/latest"
-ASSET="rustdesk-server-linux-arm64v8.zip"
+DOWNLOAD_PREFIX="https://github.com/rustdesk/rustdesk-server/releases/download/"
 
 ROOT="/opt/rustdesk-updater"
 BACKUPS="$ROOT/backups"
@@ -9,30 +10,53 @@ LOGS="$ROOT/logs"
 WORK="/tmp/rustdesk-updater"
 STATE="$ROOT/last-check.json"
 LOG="$LOGS/updater$(date +%Y%m%d).log"
+LOCK="/tmp/rustdesk-updater.lock"
 
+BIN_DIR="/usr/bin"
+INIT="/etc/init.d/rustdesk-server"
+
+KEEP_BACKUPS=3
+KEEP_LOGS=30
+# Free space required in the work directory (download + unpacked files), KiB.
+MIN_WORK_KB=40960
+
+umask 022
 mkdir -p "$ROOT" "$BACKUPS" "$LOGS" "$WORK" || exit 1
 
-exec 9>/tmp/rustdesk-updater.lock
+exec 9>"$LOCK"
 flock -n 9 || {
 	echo "Обновление или откат уже выполняется"
 	exit 1
 }
+
+cleanup() {
+	rm -f "$WORK"/*.zip "$WORK/hbbs" "$WORK/hbbr" "$WORK/release.json" 2>/dev/null
+	[ -n "$STAGE" ] && rm -rf "$STAGE"
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
 
 CURRENT=""
 RELAY=""
 VERSION=""
 EXPECTED=""
 URL=""
+ASSET=""
+ARCH=""
+STAGE=""
 
 log() {
 	local level="${1:-INFO}"
 	local func="${2:-}"
+	local line
 	shift 2
-	echo "[$(date '+%H:%M:%S')][${level}:${func}] $*" >> "$LOG"
-	echo "[$(date '+%H:%M:%S')][${level}:${func}] $*"
+	line="[$(date '+%H:%M:%S')][${level}:${func}] $*"
+	echo "$line" >> "$LOG"
+	echo "$line"
 }
 
 get_version() {
+	[ -x "$1" ] || return 1
 	"$1" --version 2>&1 | awk 'NR == 1 { print $2 }'
 }
 
@@ -41,7 +65,7 @@ valid_version() {
 }
 
 version_greater() {
-	awk -F. -v a="$1" -v b="$2" '
+	awk -v a="$1" -v b="$2" '
 	BEGIN {
 		split(a, x, ".")
 		split(b, y, ".")
@@ -54,23 +78,22 @@ version_greater() {
 }
 
 write_state() {
-	STATUS="$1"
-	MESSAGE="$2"
-
 	jq -n \
 		--arg time "$(date '+%Y-%m-%d %H:%M:%S')" \
 		--arg hbbs "$CURRENT" \
 		--arg hbbr "$RELAY" \
 		--arg latest "$VERSION" \
 		--arg sha256 "$EXPECTED" \
-		--arg status "$STATUS" \
-		--arg message "$MESSAGE" \
+		--arg arch "$ARCH" \
+		--arg status "$1" \
+		--arg message "$2" \
 		'{
 			checked_at: $time,
 			hbbs_version: $hbbs,
 			hbbr_version: $hbbr,
 			latest_version: $latest,
 			sha256: $sha256,
+			arch: $arch,
 			status: $status,
 			message: $message
 		}' > "$STATE.tmp" &&
@@ -83,9 +106,66 @@ fail() {
 	return 1
 }
 
+free_kb() {
+	df -k "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'
+}
+
+need_space() {
+	local dir="$1" need="$2" have
+	have="$(free_kb "$dir")"
+	case "$have" in
+		''|*[!0-9]*) return 0 ;;
+	esac
+	[ "$have" -ge "$need" ]
+}
+
+file_kb() {
+	local total=0 f size
+	for f in "$@"; do
+		[ -f "$f" ] || continue
+		size="$(wc -c < "$f")"
+		total=$((total + size))
+	done
+	echo $(((total + 1023) / 1024))
+}
+
+# Maps the router CPU to the asset name published by rustdesk-server.
+# Can be overridden with: uci set rustdesk-updater.main.arch=<arm64v8|armv7|amd64|i386>
+detect_arch() {
+	ARCH="$(uci -q get rustdesk-updater.main.arch)"
+
+	if [ -z "$ARCH" ]; then
+		case "$(uname -m)" in
+			aarch64|arm64) ARCH="arm64v8" ;;
+			armv7*|armv8l) ARCH="armv7" ;;
+			x86_64|amd64) ARCH="amd64" ;;
+			i?86) ARCH="i386" ;;
+			*) ARCH="" ;;
+		esac
+	fi
+
+	case "$ARCH" in
+		arm64v8|armv7|amd64|i386) ;;
+		*)
+			fail "Архитектура $(uname -m) не поддерживается сборками rustdesk-server"
+			return 1
+			;;
+	esac
+
+	ASSET="rustdesk-server-linux-${ARCH}.zip"
+}
+
+# Sets CURRENT/RELAY. Returns 1 on error, 2 if components are not installed.
 read_installed_versions() {
-	CURRENT="$(get_version /usr/bin/hbbs)"
-	RELAY="$(get_version /usr/bin/hbbr)"
+	CURRENT=""
+	RELAY=""
+
+	if [ ! -e "$BIN_DIR/hbbs" ] && [ ! -e "$BIN_DIR/hbbr" ]; then
+		return 2
+	fi
+
+	CURRENT="$(get_version "$BIN_DIR/hbbs")"
+	RELAY="$(get_version "$BIN_DIR/hbbr")"
 
 	if ! valid_version "$CURRENT" || ! valid_version "$RELAY"; then
 		fail "Не удалось определить версии hbbs/hbbr"
@@ -98,22 +178,36 @@ read_installed_versions() {
 	fi
 }
 
+# Same as read_installed_versions, but treats "not installed" as success
+# with empty CURRENT.
+read_installed_or_missing() {
+	local rc=0
+	read_installed_versions || rc=$?
+	[ "$rc" -eq 2 ] && return 0
+	return "$rc"
+}
+
 check_release() {
-	curl -fsSL --connect-timeout 15 --max-time 60 \
+	local digest
+
+	detect_arch || return 1
+
+	curl -fsSL --connect-timeout 8 --max-time 15 \
 		-H 'Accept: application/vnd.github+json' \
+		-H 'X-GitHub-Api-Version: 2022-11-28' \
 		"$API" -o "$WORK/release.json" || {
 			fail "GitHub API недоступен"
 			return 1
 		}
 
 	VERSION="$(jq -r '.tag_name // empty' "$WORK/release.json")"
-	DIGEST="$(jq -r \
+	digest="$(jq -r \
 		--arg name "$ASSET" \
-		'.assets[] | select(.name == $name) | .digest // empty' \
+		'first(.assets[] | select(.name == $name) | .digest // empty)' \
 		"$WORK/release.json")"
 	URL="$(jq -r \
 		--arg name "$ASSET" \
-		'.assets[] | select(.name == $name) | .browser_download_url // empty' \
+		'first(.assets[] | select(.name == $name) | .browser_download_url // empty)' \
 		"$WORK/release.json")"
 
 	VERSION="${VERSION#v}"
@@ -123,123 +217,52 @@ check_release() {
 		return 1
 	fi
 
-	if ! echo "$DIGEST" | grep -Eq '^sha256:[a-f0-9]{64}$'; then
+	if [ -z "$URL" ]; then
+		fail "В релизе $VERSION нет архива $ASSET"
+		return 1
+	fi
+
+	if ! echo "$digest" | grep -Eq '^sha256:[a-f0-9]{64}$'; then
 		fail "SHA256 отсутствует или имеет неверный формат"
 		return 1
 	fi
 
 	case "$URL" in
-		https://github.com/rustdesk/rustdesk-server/releases/download/*/"$ASSET") ;;
+		"$DOWNLOAD_PREFIX"*/"$ASSET") ;;
 		*)
 			fail "Недопустимая ссылка на архив"
 			return 1
 			;;
 	esac
 
-	EXPECTED="${DIGEST#sha256:}"
+	EXPECTED="${digest#sha256:}"
 	return 0
 }
 
 verify_backup_hashes() {
-	local VERIFY_DIR="$1"
-	local EXPECTED_HBBS EXPECTED_HBBR ACTUAL_HBBS ACTUAL_HBBR
+	local dir="$1"
+	local exp_hbbs exp_hbbr act_hbbs act_hbbr
 
-	[ -s "$VERIFY_DIR/hbbs" ] &&
-	[ -s "$VERIFY_DIR/hbbr" ] &&
-	[ -s "$VERIFY_DIR/hbbs.sha256" ] &&
-	[ -s "$VERIFY_DIR/hbbr.sha256" ] || return 1
+	[ -s "$dir/hbbs" ] &&
+	[ -s "$dir/hbbr" ] &&
+	[ -s "$dir/hbbs.sha256" ] &&
+	[ -s "$dir/hbbr.sha256" ] || return 1
 
-	EXPECTED_HBBS="$(cat "$VERIFY_DIR/hbbs.sha256")" || return 1
-	EXPECTED_HBBR="$(cat "$VERIFY_DIR/hbbr.sha256")" || return 1
+	exp_hbbs="$(cat "$dir/hbbs.sha256")" || return 1
+	exp_hbbr="$(cat "$dir/hbbr.sha256")" || return 1
 
-	[ "${#EXPECTED_HBBS}" -eq 64 ] || return 1
-	[ "${#EXPECTED_HBBR}" -eq 64 ] || return 1
+	[ "${#exp_hbbs}" -eq 64 ] || return 1
+	[ "${#exp_hbbr}" -eq 64 ] || return 1
 
-	case "$EXPECTED_HBBS$EXPECTED_HBBR" in
+	case "$exp_hbbs$exp_hbbr" in
 		*[!0-9a-f]*) return 1 ;;
 	esac
 
-	ACTUAL_HBBS="$(sha256sum "$VERIFY_DIR/hbbs")" || return 1
-	ACTUAL_HBBR="$(sha256sum "$VERIFY_DIR/hbbr")" || return 1
+	act_hbbs="$(sha256sum "$dir/hbbs")" || return 1
+	act_hbbr="$(sha256sum "$dir/hbbr")" || return 1
 
-	ACTUAL_HBBS="${ACTUAL_HBBS%% *}"
-	ACTUAL_HBBR="${ACTUAL_HBBR%% *}"
-
-	[ "$ACTUAL_HBBS" = "$EXPECTED_HBBS" ] &&
-	[ "$ACTUAL_HBBR" = "$EXPECTED_HBBR" ]
-}
-
-save_current_backup() {
-	BACKUP_COMMENT="${1:-}"
-
-	read_installed_versions || return 1
-
-	DIR="$BACKUPS/$CURRENT"
-
-	if [ -s "$DIR/hbbs" ] &&
-	   [ -s "$DIR/hbbr" ] &&
-	   [ "$(cat "$DIR/version" 2>/dev/null)" = "$CURRENT" ] &&
-	   verify_backup_hashes "$DIR" &&
-	   verify_pair "$DIR/hbbs" "$DIR/hbbr" "$CURRENT"; then
-		log INFO save_current_backup "Проверенная резервная копия $CURRENT уже существует"
-		return 0
-	fi
-
-	TMP="$BACKUPS/.${CURRENT}.$$"
-	rm -rf "$TMP"
-	mkdir -p "$TMP" || return 1
-
-	if ! cp -p /usr/bin/hbbs "$TMP/hbbs" ||
-	   ! cp -p /usr/bin/hbbr "$TMP/hbbr"; then
-		rm -rf "$TMP"
-		fail "Не удалось скопировать текущие бинарники"
-		return 1
-	fi
-
-	chmod 755 "$TMP/hbbs" "$TMP/hbbr" || {
-		rm -rf "$TMP"
-		return 1
-	}
-
-	H1="$(sha256sum "$TMP/hbbs" | awk '{print $1}')"
-	H2="$(sha256sum "$TMP/hbbr" | awk '{print $1}')"
-
-	printf '%s\n' "$CURRENT" > "$TMP/version" || return 1
-	printf '%s\n' "$H1" > "$TMP/hbbs.sha256" || return 1
-	printf '%s\n' "$H2" > "$TMP/hbbr.sha256" || return 1
-
-	if [ -n "$BACKUP_COMMENT" ]; then
-		printf '%s\n' "$BACKUP_COMMENT" > "$TMP/comment" || return 1
-	fi
-
-	if [ -d "$DIR" ]; then
-		rm -rf "$DIR" || {
-			rm -rf "$TMP"
-			return 1
-		}
-	fi
-
-	mv "$TMP" "$DIR" || {
-		rm -rf "$TMP"
-		return 1
-	}
-
-	log INFO save_current_backup "Создана резервная копия $CURRENT"
-	return 0
-}
-
-prune_backups() {
-	COUNT=0
-
-	for DIR in $(ls -1dt "$BACKUPS"/*/ 2>/dev/null); do
-		[ -d "$DIR" ] || continue
-		COUNT=$((COUNT + 1))
-
-		if [ "$COUNT" -gt 3 ]; then
-			log INFO prune_backups "Удаление старой резервной копии ${DIR%/}"
-			rm -rf "$DIR"
-		fi
-	done
+	[ "${act_hbbs%% *}" = "$exp_hbbs" ] &&
+	[ "${act_hbbr%% *}" = "$exp_hbbr" ]
 }
 
 verify_pair() {
@@ -249,21 +272,123 @@ verify_pair() {
 	[ "$(get_version "$2")" = "$3" ]
 }
 
-stop_rustdesk() {
-	# Сервисы могут быть запущены — останавливаем их перед заменой бинарников.
-	if ! pidof hbbs >/dev/null 2>&1 && ! pidof hbbr >/dev/null 2>&1; then
+valid_backup() {
+	local dir="$1" version="$2"
+
+	[ "$(cat "$dir/version" 2>/dev/null)" = "$version" ] &&
+	verify_backup_hashes "$dir" &&
+	verify_pair "$dir/hbbs" "$dir/hbbr" "$version"
+}
+
+# Backs up the installed pair. Does nothing when components are missing.
+save_current_backup() {
+	local comment="${1:-}"
+	local dir tmp h1 h2 rc=0
+
+	read_installed_versions || rc=$?
+	[ "$rc" -eq 2 ] && return 0
+	[ "$rc" -eq 0 ] || return 1
+
+	dir="$BACKUPS/$CURRENT"
+
+	if valid_backup "$dir" "$CURRENT"; then
+		log INFO save_current_backup "Проверенная резервная копия $CURRENT уже существует"
 		return 0
 	fi
 
-	if ! /etc/init.d/rustdesk-server stop; then
+	if ! need_space "$BACKUPS" "$(($(file_kb "$BIN_DIR/hbbs" "$BIN_DIR/hbbr") + 1024))"; then
+		fail "Недостаточно места в $BACKUPS для резервной копии"
 		return 1
 	fi
 
-	i=0
-	while [ "$i" -lt 30 ]; do
-		if ! pidof hbbs >/dev/null 2>&1 && ! pidof hbbr >/dev/null 2>&1; then
-			return 0
+	tmp="$BACKUPS/.${CURRENT}.$$"
+	rm -rf "$tmp"
+	mkdir -p "$tmp" || return 1
+
+	if ! cp -p "$BIN_DIR/hbbs" "$tmp/hbbs" ||
+	   ! cp -p "$BIN_DIR/hbbr" "$tmp/hbbr" ||
+	   ! chmod 755 "$tmp/hbbs" "$tmp/hbbr"; then
+		rm -rf "$tmp"
+		fail "Не удалось скопировать текущие бинарники"
+		return 1
+	fi
+
+	h1="$(sha256sum "$tmp/hbbs" | awk '{print $1}')"
+	h2="$(sha256sum "$tmp/hbbr" | awk '{print $1}')"
+
+	if ! printf '%s\n' "$CURRENT" > "$tmp/version" ||
+	   ! printf '%s\n' "$h1" > "$tmp/hbbs.sha256" ||
+	   ! printf '%s\n' "$h2" > "$tmp/hbbr.sha256" ||
+	   { [ -n "$comment" ] && ! printf '%s\n' "$comment" > "$tmp/comment"; }; then
+		rm -rf "$tmp"
+		fail "Не удалось записать резервную копию"
+		return 1
+	fi
+
+	if [ -d "$dir" ] && ! rm -rf "$dir"; then
+		rm -rf "$tmp"
+		return 1
+	fi
+
+	mv "$tmp" "$dir" || {
+		rm -rf "$tmp"
+		return 1
+	}
+
+	log INFO save_current_backup "Создана резервная копия $CURRENT"
+	return 0
+}
+
+# Keeps the newest $KEEP_BACKUPS backups (by version) plus the version
+# that is installed right now.
+prune_backups() {
+	local installed="$1" count=0 v
+
+	for v in $(
+		for d in "$BACKUPS"/*/; do
+			[ -d "$d" ] || continue
+			d="${d%/}"
+			echo "${d##*/}"
+		done | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1nr -k2,2nr -k3,3nr
+	); do
+		[ "$v" = "$installed" ] && continue
+		count=$((count + 1))
+
+		if [ "$count" -ge "$KEEP_BACKUPS" ]; then
+			log INFO prune_backups "Удаление старой резервной копии $v"
+			rm -rf "${BACKUPS:?}/$v"
 		fi
+	done
+
+	rm -rf "$BACKUPS"/.[0-9]*.[0-9]* 2>/dev/null
+}
+
+prune_logs() {
+	local count=0 f
+
+	for f in $(ls -1 "$LOGS"/updater*.log 2>/dev/null | sort -r); do
+		count=$((count + 1))
+		[ "$count" -gt "$KEEP_LOGS" ] && rm -f "$f"
+	done
+}
+
+running() {
+	pidof hbbs >/dev/null 2>&1 && pidof hbbr >/dev/null 2>&1
+}
+
+any_running() {
+	pidof hbbs >/dev/null 2>&1 || pidof hbbr >/dev/null 2>&1
+}
+
+stop_rustdesk() {
+	local i=0
+
+	any_running || return 0
+
+	[ -x "$INIT" ] && "$INIT" stop
+
+	while [ "$i" -lt 30 ]; do
+		any_running || return 0
 		sleep 1
 		i=$((i + 1))
 	done
@@ -271,100 +396,106 @@ stop_rustdesk() {
 	return 1
 }
 
-# Install a pair of binaries and always attempt to restore/start
-# the previous service if installation or startup fails.
-deploy_pair() {
-	SOURCE_HBBS="$1"
-	SOURCE_HBBR="$2"
-	TARGET_VERSION="$3"
+start_rustdesk() {
+	local i=0
 
-	if ! verify_pair "$SOURCE_HBBS" "$SOURCE_HBBR" "$TARGET_VERSION"; then
+	[ -x "$INIT" ] || return 1
+	"$INIT" start || return 1
+
+	# Give procd a moment to spawn both daemons.
+	while [ "$i" -lt 10 ]; do
+		sleep 1
+		running && return 0
+		i=$((i + 1))
+	done
+
+	return 1
+}
+
+# Installs a pair of binaries. If installation or startup fails, the
+# previous pair (if any) is restored and the service is started again.
+deploy_pair() {
+	local src_hbbs="$1" src_hbbr="$2" target="$3"
+	local had_old=0 was_running=0 ok=1 restore_ok=1
+
+	if ! verify_pair "$src_hbbs" "$src_hbbr" "$target"; then
 		fail "Проверка исходных бинарников не пройдена"
 		return 1
 	fi
 
-	STAGE="/tmp/rustdesk-deploy.$$"
+	STAGE="$WORK/deploy.$$"
+	rm -rf "$STAGE"
 	mkdir -p "$STAGE" || return 1
 
-	cp -p "$SOURCE_HBBS" "$STAGE/hbbs.new" &&
-	cp -p "$SOURCE_HBBR" "$STAGE/hbbr.new" || {
-		rm -rf "$STAGE"
+	if ! cp -p "$src_hbbs" "$STAGE/hbbs.new" ||
+	   ! cp -p "$src_hbbr" "$STAGE/hbbr.new" ||
+	   ! chmod 755 "$STAGE/hbbs.new" "$STAGE/hbbr.new"; then
 		fail "Не удалось подготовить новые файлы"
 		return 1
-	}
+	fi
 
-	chmod 755 "$STAGE/hbbs.new" "$STAGE/hbbr.new" || {
-		rm -rf "$STAGE"
-		return 1
-	}
+	if [ -s "$BIN_DIR/hbbs" ] && [ -s "$BIN_DIR/hbbr" ]; then
+		if ! cp -p "$BIN_DIR/hbbs" "$STAGE/hbbs.old" ||
+		   ! cp -p "$BIN_DIR/hbbr" "$STAGE/hbbr.old"; then
+			fail "Не удалось сохранить текущие бинарники перед установкой"
+			return 1
+		fi
+		had_old=1
+	fi
 
-	cp -p /usr/bin/hbbs "$STAGE/hbbs.old" &&
-	cp -p /usr/bin/hbbr "$STAGE/hbbr.old" || {
-		rm -rf "$STAGE"
-		fail "Не удалось сохранить текущие бинарники перед установкой"
-		return 1
-	}
+	any_running && was_running=1
 
 	if ! stop_rustdesk; then
-		rm -rf "$STAGE"
+		start_rustdesk >/dev/null 2>&1
 		fail "Не удалось остановить RustDesk Server"
 		return 1
 	fi
 
-	INSTALL_OK=1
+	# Copy to a temporary name on the target filesystem, then rename:
+	# the binary is never left half-written.
+	cp -p "$STAGE/hbbs.new" "$BIN_DIR/.hbbs.new" &&
+		cp -p "$STAGE/hbbr.new" "$BIN_DIR/.hbbr.new" &&
+		mv -f "$BIN_DIR/.hbbs.new" "$BIN_DIR/hbbs" &&
+		mv -f "$BIN_DIR/.hbbr.new" "$BIN_DIR/hbbr" || ok=0
+	rm -f "$BIN_DIR/.hbbs.new" "$BIN_DIR/.hbbr.new"
 
-	mv -f "$STAGE/hbbs.new" /usr/bin/hbbs || INSTALL_OK=0
-	if [ "$INSTALL_OK" = "1" ]; then
-		mv -f "$STAGE/hbbr.new" /usr/bin/hbbr || INSTALL_OK=0
+	if [ "$ok" = "1" ]; then
+		verify_pair "$BIN_DIR/hbbs" "$BIN_DIR/hbbr" "$target" || ok=0
 	fi
 
-	if [ "$INSTALL_OK" = "1" ]; then
-		verify_pair /usr/bin/hbbs /usr/bin/hbbr "$TARGET_VERSION" || INSTALL_OK=0
+	if [ "$ok" = "1" ]; then
+		start_rustdesk || ok=0
 	fi
 
-	if [ "$INSTALL_OK" = "1" ]; then
-		/etc/init.d/rustdesk-server start || INSTALL_OK=0
-	fi
-
-	if [ "$INSTALL_OK" = "1" ]; then
-		sleep 5
-		pidof hbbs >/dev/null && pidof hbbr >/dev/null || INSTALL_OK=0
-	fi
-
-	if [ "$INSTALL_OK" = "1" ]; then
-		rm -rf "$STAGE"
-		log INFO deploy_pair "Установлена версия $TARGET_VERSION"
+	if [ "$ok" = "1" ]; then
+		log INFO deploy_pair "Установлена версия $target"
 		return 0
+	fi
+
+	if [ "$had_old" != "1" ]; then
+		fail "Установка не удалась; прежней версии для восстановления нет"
+		return 1
 	fi
 
 	log WARN deploy_pair "Установка не прошла. Восстанавливаю прежние бинарники"
 
-	RESTORE_OK=1
-	cp -p "$STAGE/hbbs.old" /usr/bin/hbbs.restore &&
-		cp -p "$STAGE/hbbr.old" /usr/bin/hbbr.restore || RESTORE_OK=0
+	cp -p "$STAGE/hbbs.old" "$BIN_DIR/.hbbs.restore" &&
+		cp -p "$STAGE/hbbr.old" "$BIN_DIR/.hbbr.restore" &&
+		chmod 755 "$BIN_DIR/.hbbs.restore" "$BIN_DIR/.hbbr.restore" &&
+		mv -f "$BIN_DIR/.hbbs.restore" "$BIN_DIR/hbbs" &&
+		mv -f "$BIN_DIR/.hbbr.restore" "$BIN_DIR/hbbr" || restore_ok=0
+	rm -f "$BIN_DIR/.hbbs.restore" "$BIN_DIR/.hbbr.restore"
 
-	if [ "$RESTORE_OK" = "1" ]; then
-		chmod 755 /usr/bin/hbbs.restore /usr/bin/hbbr.restore || RESTORE_OK=0
-	fi
+	stop_rustdesk >/dev/null 2>&1
 
-	if [ "$RESTORE_OK" = "1" ]; then
-		mv -f /usr/bin/hbbs.restore /usr/bin/hbbs &&
-			mv -f /usr/bin/hbbr.restore /usr/bin/hbbr || RESTORE_OK=0
-	fi
-
-	/etc/init.d/rustdesk-server start || RESTORE_OK=0
-	sleep 5
-
-	if pidof hbbs >/dev/null && pidof hbbr >/dev/null; then
+	if start_rustdesk; then
 		log INFO deploy_pair "Прежняя версия восстановлена, процессы работают"
-	else
-		RESTORE_OK=0
+	elif [ "$was_running" = "1" ]; then
+		restore_ok=0
 		log ERROR deploy_pair "Процессы RustDesk не запущены"
 	fi
 
-	rm -rf "$STAGE"
-
-	if [ "$RESTORE_OK" = "1" ]; then
+	if [ "$restore_ok" = "1" ]; then
 		fail "Установка не удалась; прежняя версия восстановлена"
 	else
 		fail "Установка и восстановление завершились с ошибкой; требуется проверка службы"
@@ -375,11 +506,16 @@ deploy_pair() {
 
 do_check() {
 	check_release || return 1
-	read_installed_versions || return 1
+	read_installed_or_missing || return 1
 
-	log INFO do_check "Установленная версия: $CURRENT"
-	log INFO do_check "Последняя версия GitHub: $VERSION"
+	log INFO do_check "Установленная версия: ${CURRENT:-нет}"
+	log INFO do_check "Последняя версия GitHub: $VERSION ($ASSET)"
 	log INFO do_check "SHA256: $EXPECTED"
+
+	if [ -z "$CURRENT" ]; then
+		write_state "not_installed" "Компоненты не установлены; доступна версия $VERSION"
+		return 0
+	fi
 
 	if [ "$CURRENT" = "$VERSION" ]; then
 		write_state "up_to_date" "Установлена последняя версия"
@@ -388,90 +524,147 @@ do_check() {
 	fi
 
 	if version_greater "$VERSION" "$CURRENT"; then
-		write_state "update_available" "Доступно новое обновление"
+		write_state "update_available" "Доступно обновление до $VERSION"
 		log INFO do_check "Доступно обновление до $VERSION"
 		return 0
 	fi
 
-	fail "На GitHub обнаружена более старая версия; обновление запрещено"
+	write_state "newer_installed" "Установлена версия новее, чем на GitHub ($VERSION)"
+	log WARN do_check "Установленная версия $CURRENT новее $VERSION; обновление не требуется"
+	return 0
 }
 
-do_update() {
-	check_release || return 1
-	install_release
-}
-
+# install_release [force]
+# force=1 reinstalls the latest release even if that version is installed.
 install_release() {
-	read_installed_versions || return 1
+	local force="${1:-0}" previous actual need note
 
-	if [ "$CURRENT" = "$VERSION" ]; then
-		write_state "up_to_date" "Установлена последняя версия"
-		log INFO install_release "Обновление не требуется"
-		return 0
+	read_installed_or_missing || return 1
+	previous="$CURRENT"
+
+	if [ -n "$previous" ] && [ "$force" != "1" ]; then
+		if [ "$previous" = "$VERSION" ]; then
+			write_state "up_to_date" "Установлена последняя версия"
+			log INFO install_release "Обновление не требуется"
+			return 0
+		fi
+
+		if ! version_greater "$VERSION" "$previous"; then
+			fail "Установка старой версии запрещена"
+			return 1
+		fi
 	fi
 
-	if ! version_greater "$VERSION" "$CURRENT"; then
+	if [ -n "$previous" ] && [ "$force" = "1" ] && [ "$previous" != "$VERSION" ] &&
+	   ! version_greater "$VERSION" "$previous"; then
 		fail "Установка старой версии запрещена"
 		return 1
 	fi
 
-	write_state "updating" "Загрузка версии $VERSION"
-	log INFO install_release "Загрузка версии $VERSION"
+	need=$((MIN_WORK_KB))
+	if ! need_space "$WORK" "$need"; then
+		fail "Недостаточно места в $WORK для загрузки (нужно ~$((need / 1024)) МБ)"
+		return 1
+	fi
 
-	curl -fL --retry 3 --connect-timeout 15 --max-time 300 \
+	write_state "updating" "Загрузка версии $VERSION"
+	log INFO install_release "Загрузка $ASSET версии $VERSION"
+
+	curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
 		"$URL" -o "$WORK/$ASSET" || {
 			fail "Не удалось загрузить архив"
 			return 1
 		}
 
-	ACTUAL="$(sha256sum "$WORK/$ASSET" | awk '{print $1}')"
+	actual="$(sha256sum "$WORK/$ASSET" | awk '{print $1}')"
 
-	if [ "$ACTUAL" != "$EXPECTED" ]; then
+	if [ "$actual" != "$EXPECTED" ]; then
 		fail "SHA256 архива не совпадает. Установка отменена"
 		return 1
 	fi
 
 	log INFO install_release "SHA256 совпадает"
 
-	unzip -p "$WORK/$ASSET" arm64v8/hbbs > "$WORK/hbbs" || {
-		fail "Не удалось извлечь hbbs"
-		return 1
-	}
-
-	unzip -p "$WORK/$ASSET" arm64v8/hbbr > "$WORK/hbbr" || {
-		fail "Не удалось извлечь hbbr"
-		return 1
-	}
-
-	chmod 755 "$WORK/hbbs" "$WORK/hbbr" || return 1
+	extract_binary hbbs || return 1
+	extract_binary hbbr || return 1
+	rm -f "$WORK/$ASSET"
 
 	if ! verify_pair "$WORK/hbbs" "$WORK/hbbr" "$VERSION"; then
 		fail "Версии бинарников в архиве не совпадают с релизом"
 		return 1
 	fi
 
-	save_current_backup "Обновление с $CURRENT до $VERSION" || return 1
-
-	if ! deploy_pair "$WORK/hbbs" "$WORK/hbbr" "$VERSION"; then
-		return 1
+	if [ -n "$previous" ]; then
+		if [ "$previous" = "$VERSION" ]; then
+			note="Переустановка версии $VERSION"
+		else
+			note="Обновление с $previous до $VERSION"
+		fi
+		save_current_backup "$note" || return 1
 	fi
 
-	write_state "updated" "Обновление до $VERSION выполнено успешно"
-	prune_backups
+	deploy_pair "$WORK/hbbs" "$WORK/hbbr" "$VERSION" || return 1
+
+	CURRENT="$VERSION"
+	RELAY="$VERSION"
+
+	if [ -z "$previous" ]; then
+		write_state "updated" "Версия $VERSION установлена"
+	elif [ "$previous" = "$VERSION" ]; then
+		write_state "reinstalled" "Переустановка версии $VERSION выполнена успешно"
+	else
+		write_state "updated" "Обновление до $VERSION выполнено успешно"
+	fi
+
+	prune_backups "$VERSION"
 	return 0
 }
 
-do_auto() {
-	AUTO_INSTALL="$(uci -q get rustdesk-updater.main.auto_install)"
+# Extracts <name> from the release archive regardless of the folder
+# name inside it (arm64v8/, amd64/, ...).
+extract_binary() {
+	local name="$1" entry
 
-	[ "${AUTO_INSTALL:-1}" = "1" ] || {
-		log INFO do_auto "Автоматическая установка отключена"
-		return 0
+	entry="$(unzip -Z1 "$WORK/$ASSET" 2>/dev/null | grep -E "(^|/)${name}\$" | head -n 1)"
+	[ -n "$entry" ] || entry="$(unzip -l "$WORK/$ASSET" 2>/dev/null |
+		awk -v n="$name" '{ p = $NF } p == n || p ~ ("/" n "$") { print p; exit }')"
+
+	if [ -z "$entry" ]; then
+		fail "В архиве нет файла $name"
+		return 1
+	fi
+
+	unzip -p "$WORK/$ASSET" "$entry" > "$WORK/$name" && [ -s "$WORK/$name" ] || {
+		fail "Не удалось извлечь $name"
+		return 1
 	}
 
-	# One GitHub request: reuse this release data for installation.
+	chmod 755 "$WORK/$name"
+}
+
+do_update() {
 	check_release || return 1
-	read_installed_versions || return 1
+	install_release 0
+}
+
+do_reinstall() {
+	check_release || return 1
+	install_release 1
+}
+
+do_auto() {
+	local auto_install
+
+	auto_install="$(uci -q get rustdesk-updater.main.auto_install)"
+
+	check_release || return 1
+	read_installed_or_missing || return 1
+
+	if [ -z "$CURRENT" ]; then
+		write_state "not_installed" "Компоненты не установлены; автоматическая установка пропущена"
+		log INFO do_auto "Компоненты не установлены; автоматическая установка пропущена"
+		return 0
+	fi
 
 	if [ "$CURRENT" = "$VERSION" ]; then
 		write_state "up_to_date" "Установлена последняя версия"
@@ -480,96 +673,104 @@ do_auto() {
 	fi
 
 	if ! version_greater "$VERSION" "$CURRENT"; then
-		fail "Автоматическая установка старой версии запрещена"
-		return 1
+		write_state "newer_installed" "Установлена версия новее, чем на GitHub ($VERSION)"
+		log WARN do_auto "Установленная версия $CURRENT новее $VERSION; пропуск"
+		return 0
 	fi
 
-	install_release
+	if [ "${auto_install:-1}" != "1" ]; then
+		write_state "update_available" "Доступно обновление до $VERSION (автоустановка отключена)"
+		log INFO do_auto "Доступно обновление до $VERSION; автоматическая установка отключена"
+		return 0
+	fi
+
+	install_release 0
 }
 
 do_rollback() {
-	TARGET="$1"
+	local target="$1" src
 
-	if ! valid_version "$TARGET"; then
+	if ! valid_version "$target"; then
 		fail "Некорректный номер версии для отката"
 		return 1
 	fi
 
-	DIR="$BACKUPS/$TARGET"
+	src="$BACKUPS/$target"
 
-	if [ ! -s "$DIR/hbbs" ] || [ ! -s "$DIR/hbbr" ] ||
-	   [ "$(cat "$DIR/version" 2>/dev/null)" != "$TARGET" ]; then
-		fail "Резервная копия версии $TARGET не найдена или повреждена"
+	if [ ! -s "$src/hbbs" ] || [ ! -s "$src/hbbr" ] ||
+	   [ "$(cat "$src/version" 2>/dev/null)" != "$target" ]; then
+		fail "Резервная копия версии $target не найдена или повреждена"
 		return 1
 	fi
 
-	if ! verify_backup_hashes "$DIR"; then
-		fail "SHA256 резервной копии $TARGET не совпадает или отсутствует"
+	if ! verify_backup_hashes "$src"; then
+		fail "SHA256 резервной копии $target не совпадает или отсутствует"
 		return 1
 	fi
 
-	if ! verify_pair "$DIR/hbbs" "$DIR/hbbr" "$TARGET"; then
+	if ! verify_pair "$src/hbbs" "$src/hbbr" "$target"; then
 		fail "Проверка версии резервной копии не пройдена"
 		return 1
 	fi
 
-	read_installed_versions || return 1
+	read_installed_or_missing || return 1
 
-	if [ "$CURRENT" = "$TARGET" ]; then
+	if [ "$CURRENT" = "$target" ]; then
 		write_state "up_to_date" "Эта версия уже установлена"
-		log INFO do_rollback "Версия $TARGET уже установлена"
+		log INFO do_rollback "Версия $target уже установлена"
 		return 0
 	fi
 
-	save_current_backup "Откат с $CURRENT на $TARGET" || return 1
-
-	write_state "rolling_back" "Откат на версию $TARGET"
-	log INFO do_rollback "Начинаю откат на $TARGET"
-
-	if ! deploy_pair "$DIR/hbbs" "$DIR/hbbr" "$TARGET"; then
-		return 1
+	if [ -n "$CURRENT" ]; then
+		save_current_backup "Откат с $CURRENT на $target" || return 1
 	fi
 
-	write_state "rolled_back" "Откат на версию $TARGET выполнен успешно"
-	prune_backups
+	write_state "rolling_back" "Откат на версию $target"
+	log INFO do_rollback "Начинаю откат на $target"
+
+	deploy_pair "$src/hbbs" "$src/hbbr" "$target" || return 1
+
+	CURRENT="$target"
+	RELAY="$target"
+	write_state "rolled_back" "Откат на версию $target выполнен успешно"
+	prune_backups "$target"
 	return 0
 }
 
 do_delete() {
-	read_installed_versions || return 1
+	local rc=0
+
+	read_installed_versions || rc=$?
+
+	if [ "$rc" -eq 2 ]; then
+		write_state "not_installed" "Компоненты уже удалены"
+		log INFO do_delete "Компоненты уже удалены"
+		return 0
+	fi
+
+	[ "$rc" -eq 0 ] || return 1
 
 	log INFO do_delete "Удаление компонентов версии $CURRENT"
 
 	save_current_backup "Удаление компонентов версии $CURRENT" || return 1
 
-	stop_rustdesk >/dev/null 2>&1 || true
+	if ! stop_rustdesk; then
+		fail "Не удалось остановить RustDesk Server; удаление отменено"
+		return 1
+	fi
 
-	rm -f /usr/bin/hbbs /usr/bin/hbbr
+	rm -f "$BIN_DIR/hbbs" "$BIN_DIR/hbbr" || {
+		fail "Не удалось удалить бинарники"
+		return 1
+	}
 
-	write_state "deleted" "Компоненты версии $CURRENT удалены"
+	write_state "deleted" "Компоненты версии $CURRENT удалены (резервная копия сохранена)"
 	log INFO do_delete "Компоненты версии $CURRENT удалены"
 
 	return 0
 }
 
-do_reinstall() {
-	read_installed_versions || return 1
-
-	log INFO do_reinstall "Переустановка версии $CURRENT"
-
-	save_current_backup "Переустановка версии $CURRENT" || return 1
-
-	stop_rustdesk >/dev/null 2>&1 || true
-
-	if ! deploy_pair /usr/bin/hbbs /usr/bin/hbbr "$CURRENT"; then
-		return 1
-	fi
-
-	write_state "reinstalled" "Переустановка версии $CURRENT выполнена успешно"
-	log INFO do_reinstall "Переустановка версии $CURRENT выполнена успешно"
-
-	return 0
-}
+prune_logs
 
 case "$1" in
 	check)
@@ -577,6 +778,9 @@ case "$1" in
 		;;
 	update)
 		do_update
+		;;
+	reinstall)
+		do_reinstall
 		;;
 	auto)
 		do_auto
@@ -592,11 +796,8 @@ case "$1" in
 	delete)
 		do_delete
 		;;
-	reinstall)
-		do_reinstall
-		;;
 	*)
-		echo "Использование: $0 {check|update|auto|rollback X.Y.Z|delete|reinstall}"
+		echo "Использование: $0 {check|update|reinstall|auto|rollback X.Y.Z|delete}"
 		exit 2
 		;;
 esac

@@ -14,41 +14,40 @@ get_config() {
 }
 
 exec 9>"$LOCK"
-flock -n 9 || exit 0
+flock 9 || exit 1
 
-AUTO_INSTALL="$(get_config auto_install)"
 FREQUENCY="$(get_config frequency)"
 HOUR="$(get_config hour)"
+MINUTE="$(get_config minute)"
 WEEKDAY="$(get_config weekday)"
 
-AUTO_INSTALL="${AUTO_INSTALL:-1}"
+# "remove" is used by the package scripts to drop the cron entry.
+[ "$1" = "remove" ] && FREQUENCY="disabled"
+
 FREQUENCY="${FREQUENCY:-daily}"
 HOUR="${HOUR:-3}"
+MINUTE="${MINUTE:-0}"
 WEEKDAY="${WEEKDAY:-1}"
-
-case "$AUTO_INSTALL" in
-	0|1) ;;
-	*) log "Invalid auto_install value"; exit 1 ;;
-esac
 
 case "$FREQUENCY" in
 	disabled|daily|weekly) ;;
-	*) log "Invalid frequency"; exit 1 ;;
+	*) log "Invalid frequency '$FREQUENCY', using daily"; FREQUENCY="daily" ;;
 esac
 
-case "$HOUR" in
-	''|*[!0-9]*) log "Invalid hour"; exit 1 ;;
-esac
-
-[ "$HOUR" -ge 0 ] && [ "$HOUR" -le 23 ] || {
-	log "Hour must be between 0 and 23"
-	exit 1
+valid_number() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 
-case "$WEEKDAY" in
-	1|2|3|4|5|6|7) ;;
-	*) log "Invalid weekday"; exit 1 ;;
-esac
+valid_number "$HOUR" 0 23 || { log "Invalid hour '$HOUR', using 3"; HOUR=3; }
+valid_number "$MINUTE" 0 59 || { log "Invalid minute '$MINUTE', using 0"; MINUTE=0; }
+valid_number "$WEEKDAY" 1 7 || { log "Invalid weekday '$WEEKDAY', using 1"; WEEKDAY=1; }
+
+# Strip leading zeros so cron gets plain numbers.
+HOUR=$((HOUR + 0))
+MINUTE=$((MINUTE + 0))
 
 mkdir -p /etc/crontabs || exit 1
 umask 077
@@ -62,24 +61,22 @@ else
 	: > "$TMP"
 fi
 
-if [ "$ENABLED" = "1" ] && [ "$AUTO_UPDATE" = "1" ]; then
-	case "$FREQUENCY" in
-		daily)
-			printf '0 %s * * * /usr/libexec/rustdesk-updater-auto %s\n' \
-				"$HOUR" "$MARKER" >> "$TMP"
-			;;
-		weekly)
-			CRON_DAY="$WEEKDAY"
-			[ "$CRON_DAY" = "7" ] && CRON_DAY="0"
-			printf '0 %s * * %s /usr/libexec/rustdesk-updater-auto %s\n' \
-				"$HOUR" "$CRON_DAY" "$MARKER" >> "$TMP"
-			;;
-	esac
-fi
+# The scheduled run always checks for a new version; whether it installs
+# it is decided by the auto_install option inside the updater.
+case "$FREQUENCY" in
+	daily)
+		printf '%s %s * * * /usr/libexec/rustdesk-updater-auto %s\n' \
+			"$MINUTE" "$HOUR" "$MARKER" >> "$TMP"
+		;;
+	weekly)
+		CRON_DAY="$WEEKDAY"
+		[ "$CRON_DAY" = "7" ] && CRON_DAY="0"
+		printf '%s %s * * %s /usr/libexec/rustdesk-updater-auto %s\n' \
+			"$MINUTE" "$HOUR" "$CRON_DAY" "$MARKER" >> "$TMP"
+		;;
+esac
 
 if [ -f "$CRONTAB" ] && cmp -s "$TMP" "$CRONTAB"; then
-	rm -f "$TMP"
-	trap - EXIT HUP INT TERM
 	exit 0
 fi
 
@@ -91,10 +88,13 @@ mv -f "$TMP" "$CRONTAB" || {
 
 trap - EXIT HUP INT TERM
 
-/etc/init.d/cron restart || {
-	log "Failed to restart cron"
-	exit 1
-}
+if [ -x /etc/init.d/cron ]; then
+	/etc/init.d/cron enabled || /etc/init.d/cron enable
+	/etc/init.d/cron restart || {
+		log "Failed to restart cron"
+		exit 1
+	}
+fi
 
 log "Schedule updated"
 exit 0

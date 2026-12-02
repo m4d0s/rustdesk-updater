@@ -1,0 +1,22 @@
+#!/bin/sh
+# Migrates settings from 1.0 (enabled/auto_update) to auto_install.
+
+[ -f /etc/config/rustdesk-updater ] || exit 0
+
+if [ -z "$(uci -q get rustdesk-updater.main.auto_install)" ]; then
+	enabled="$(uci -q get rustdesk-updater.main.enabled)"
+	auto="$(uci -q get rustdesk-updater.main.auto_update)"
+
+	if [ "${enabled:-1}" = "1" ] && [ "${auto:-1}" = "1" ]; then
+		uci -q set rustdesk-updater.main.auto_install='1'
+	else
+		uci -q set rustdesk-updater.main.auto_install='0'
+	fi
+fi
+
+uci -q delete rustdesk-updater.main.enabled
+uci -q delete rustdesk-updater.main.auto_update
+uci commit rustdesk-updater
+
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache 2>/dev/null
+exit 0

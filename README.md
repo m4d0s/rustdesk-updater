@@ -1,26 +1,50 @@
 # Rustdesk Updater (RustDesk Server in OpenWrt)
-Удобная утилита c LuCi интерфейсом для подтягивания hbbr и hbbs пакетов для rustdesk-server на OpenWrt системах
-Идёт как дополнение к пакету `luci-app-rustdesk-server` для контроля актуальности файлов и автоматического обновления
+Удобная утилита c LuCI-интерфейсом для подтягивания hbbr и hbbs для rustdesk-server на OpenWrt.
+Идёт как дополнение к пакету `luci-app-rustdesk-server` для контроля актуальности файлов и автоматического обновления.
 
 ## Проект на стадии альфа-тестирования!
-Могут быть неточности, баги или некорректное отображение интерфейса, все нужные исправления отправляйте в Issues или Pull Requests если есть уже готовые наработки
-Сейчас он проверяется на версии OpenWrt 25.12, роутере Cudy TR3000 256mb v1
-В ближайшее время сделаю также .ipk для более старых версий, если на них также есть `luci-app-rustdesk-server`
+Могут быть неточности, баги или некорректное отображение интерфейса, все нужные исправления отправляйте в Issues или Pull Requests, если есть уже готовые наработки.
+Проверяется на OpenWrt 25.12, роутере Cudy TR3000 256mb v1.
 
 ### AI Generated
-Создано с помощью ChatGPT, проверено человеком
+Создано с помощью ChatGPT и Claude, проверено человеком.
+
+## Возможности
+
+- проверка последнего релиза [rustdesk-server](https://github.com/rustdesk/rustdesk-server) и сверка SHA256 архива;
+- сборка выбирается по архитектуре роутера (`aarch64` → `arm64v8`, `armv7` → `armv7`, `x86_64` → `amd64`, `i386`);
+  при необходимости её можно задать вручную: `uci set rustdesk-updater.main.arch=arm64v8 && uci commit`;
+- обновление, переустановка и первая установка hbbs/hbbr с автоматическим откатом при неудачном запуске;
+- проверенные резервные копии (хранятся 3 последние) и откат на любую из них;
+- проверка по расписанию; автоматическая установка включается отдельно;
+- журнал по дням (хранятся 30 последних файлов) в `/opt/rustdesk-updater/logs`.
+
+## Установка
+
+Готовые пакеты — на странице [Releases](https://github.com/m4d0s/rustdesk-updater/releases):
+
+- OpenWrt 25.12 и новее: `apk add --allow-untrusted luci-app-rustdesk-updater-*.apk`
+- OpenWrt 24.10: `opkg install luci-app-rustdesk-updater-*.ipk`
+
+Пакеты не подписаны. Зависимости (`curl`, `ca-bundle`, `jq`, `unzip`, `rpcd-mod-ucode`, `ucode-mod-fs`) ставятся автоматически.
 
 ## Сборка вручную / OpenWrt SDK
 
-Для самостоятельной сборки пакета `luci-app-rustdesk-updater` под OpenWrt 25.x
-требуется исходный код OpenWrt 25.x либо **OpenWrt SDK** (`openwrt-sdk-*` для
-целевой архитектуры) — дополнительные файлы SDK при необходимости готовятся
-отдельно и не входят в репозиторий.
-
-Сборка:
+Пакет архитектурно-независимый (`PKGARCH:=all`), поэтому подойдёт SDK любой платформы нужной версии OpenWrt.
 
 ```sh
-make package/luci-app-rustdesk-updater/compile
+git clone https://github.com/m4d0s/rustdesk-updater package/luci-app-rustdesk-updater
+./scripts/feeds update -a && ./scripts/feeds install -a
+make defconfig
+make package/luci-app-rustdesk-updater/compile V=s
 ```
 
-или `make package/luci-app-rustdesk-updater/openwrt`.
+Готовый пакет появится в `bin/packages/*/`.
+
+## Автоматическая сборка
+
+GitHub Actions (`.github/workflows/build.yml`) на каждый push проверяет скрипты (ShellCheck, синтаксис JS/JSON)
+и собирает `.apk` (OpenWrt 25.12) и `.ipk` (OpenWrt 24.10) через официальный SDK.
+
+- push в ветку — обновляет **черновик** релиза `v<PKG_VERSION>` (не публичный, тег не создаётся);
+- push тега `v*` — публикует релиз с пакетами.
