@@ -198,13 +198,13 @@ jobs:
           title="${tag} (draft, ${ver}-r${rel})"
 
           id=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq ".[] | select(.draft and .tag_name == \"${tag}\") | .id" | head -n 1)
+            --jq ".[] | select(.draft and (.tag_name == \"${tag}\" or (.name | startswith(\"${tag} (draft\")))) | .id" | head -n 1)
 
           if [ -z "$id" ]; then
             gh release create "$tag" --draft --title "$title" --notes "$notes" --target "$GITHUB_SHA" dist/*
           else
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/$id" \
-              -f name="$title" -f body="$notes" -f target_commitish="$GITHUB_SHA" >/dev/null
+              -f tag_name="$tag" -f name="$title" -f body="$notes" -f target_commitish="$GITHUB_SHA" >/dev/null
             for a in $(gh api "repos/${GITHUB_REPOSITORY}/releases/$id/assets" --jq '.[].id'); do
               gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/$a"
             done
