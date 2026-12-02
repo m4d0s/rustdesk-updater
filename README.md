@@ -41,10 +41,21 @@ make package/luci-app-rustdesk-updater/compile V=s
 
 Готовый пакет появится в `bin/packages/*/`.
 
-## Автоматическая сборка
+## Автоматическая сборка и релизы
 
-GitHub Actions (`.github/workflows/build.yml`) на каждый push проверяет скрипты (ShellCheck, синтаксис JS/JSON)
-и собирает `.apk` (OpenWrt 25.12) и `.ipk` (OpenWrt 24.10) через официальный SDK.
+GitHub Actions (`.github/workflows/build.yml`) на каждый push и pull request проверяет скрипты
+(ShellCheck, синтаксис JS/JSON, наличие записи в `CHANGELOG.md`) и собирает `.apk` (OpenWrt 25.12)
+и `.ipk` (OpenWrt 24.10) через официальный SDK.
 
-- push в `main` обновляет **черновик** релиза `v<PKG_VERSION>`, push в другую ветку — свой черновик `v<PKG_VERSION>-<ветка>` (черновики не публичны, тег не создаётся);
-- push тега `v*` публикует релиз с пакетами (существующий черновик с этим тегом становится публичным).
+Как выпустить релиз:
+
+1. Поднять `PKG_VERSION` (или `PKG_RELEASE`) в `Makefile`.
+2. Добавить в `CHANGELOG.md` раздел `## v<версия>` — он станет описанием релиза.
+3. Смержить в `main`. Workflow сам создаст тег `v<версия>` и опубликует релиз с пакетами,
+   `SHA256SUMS`, описанием и списком вошедших pull request.
+
+Push в `main` без смены версии релиз не создаёт. Тег `v*`, запушенный вручную, тоже публикует релиз
+(тег должен совпадать с версией в `Makefile`).
+
+Предрелиз из любой ветки: Actions → Build packages → **Run workflow**, выбрать ветку, оставить
+галочку «prerelease». Получится предрелиз `v<версия>-pre.<номер запуска>`.
