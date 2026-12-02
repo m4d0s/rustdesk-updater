@@ -53,6 +53,8 @@ var VERSION_RE = /^\d+\.\d+\.\d+$/;
 var POLL_INTERVAL = 1500;
 /* Дольше максимального времени работы скрипта (загрузка до ~13 минут). */
 var POLL_TIMEOUT = 1200000;
+/* Сколько ждать, пока фоновая задача запишет первое состояние. */
+var START_GRACE = 20000;
 
 function notify(message, type) {
 	var el = E('div', {
@@ -237,8 +239,12 @@ function renderStatus(container, status) {
 		boxEl.appendChild(E('p', { 'class': 'error' }, [
 			_('Версии hbbs и hbbr различаются. Восстановите пару откатом на резервную копию или установите последнюю версию заново.')
 		]));
+	else if (status.present && !status.installed)
+		boxEl.appendChild(E('p', { 'class': 'error' }, [
+			_('Установка повреждена или неполная. Установите последнюю версию заново, откатитесь на резервную копию или удалите компоненты.')
+		]));
 
-	if (status.installed || status.mismatch)
+	if (status.installed || status.present)
 		actions.appendChild(makeButton(_('Удалить компоненты'), 'delete', 'btn rdu-btn-delete'));
 
 	boxEl.appendChild(actions);
@@ -517,20 +523,34 @@ return view.extend({
 			}
 
 			/* Опрашивает журнал, пока фоновая задача держит блокировку. */
-			function waitForCompletion(onDone) {
+			/*
+			 * Опрашивает журнал, пока задача держит блокировку.
+			 * beforeStamp — время последней записи состояния до запуска: задача
+			 * считается завершённой, только когда блокировка снята И состояние
+			 * обновилось (иначе медленный старт процесса принимался за конец
+			 * и показывался старый результат).
+			 */
+			function waitForCompletion(onDone, beforeStamp) {
 				var startedAt = Date.now();
 
 				function poll() {
 					return refreshLog().then(function() {
-						return callIsBusy();
-					}).then(function(result) {
-						if (result && result.busy) {
-							if (Date.now() - startedAt >= POLL_TIMEOUT) {
+						return callStatus();
+					}).then(function(current) {
+						var elapsed = Date.now() - startedAt;
+
+						if (current && current.busy) {
+							if (elapsed >= POLL_TIMEOUT) {
 								notify(_('Задача выполняется слишком долго. Проверьте журнал.'), 'error');
 								return;
 							}
 							return delay(POLL_INTERVAL).then(poll);
 						}
+
+						if (beforeStamp != null && current &&
+						    current.last_check_time === beforeStamp &&
+						    elapsed < START_GRACE)
+							return delay(POLL_INTERVAL).then(poll);
 
 						return refreshAll().then(onDone);
 					}, function() {
@@ -538,7 +558,6 @@ return view.extend({
 					});
 				}
 
-				/* Даём задаче время захватить блокировку. */
 				return delay(1000).then(poll);
 			}
 
@@ -556,7 +575,12 @@ return view.extend({
 				setBusy(true);
 				followLatest = true;
 
-				return start().then(function(result) {
+				var beforeStamp = status ? status.last_check_time : null;
+
+				return callStatus().then(function(current) {
+					if (current)
+						beforeStamp = current.last_check_time;
+				}, function() {}).then(start).then(function(result) {
 					if (result && result.busy) {
 						notify(result.output, 'error');
 						/* Задачу уже выполняет кто-то другой — следим за ней. */
@@ -572,7 +596,7 @@ return view.extend({
 
 					return waitForCompletion(function() {
 						reportResult(successStates, successMessage);
-					});
+					}, beforeStamp);
 				}).catch(function(err) {
 					notify(String(err), 'error');
 				}).finally(function() {

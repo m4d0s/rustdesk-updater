@@ -212,6 +212,8 @@ const methods = {
 				/* Пара считается установленной только при одинаковых версиях. */
 				installed: vs.version != null && vs.version == vr.version,
 				mismatch: mismatch,
+				/* Есть хотя бы один файл (в том числе повреждённая пара). */
+				present: access('/usr/bin/hbbs') || access('/usr/bin/hbbr'),
 				hbbs_sha256: binarySha256('/usr/bin/hbbs'),
 				hbbr_sha256: binarySha256('/usr/bin/hbbr'),
 				hbbs_running: hbbsRunning,
