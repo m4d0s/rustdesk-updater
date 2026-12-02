@@ -5,6 +5,7 @@ import { popen, access } from 'fs';
 
 const BASE = '/opt/rustdesk-updater';
 const BACKUPS = BASE + '/backups';
+const LOGS = BASE + '/logs';
 const UPDATER = '/usr/libexec/rustdesk-updater';
 const SCHEDULE = '/usr/libexec/rustdesk-updater-schedule';
 
@@ -115,6 +116,18 @@ function binaryVersion(path) {
 	);
 }
 
+function binarySha256(path) {
+	if (!access(path))
+		return '—';
+
+	let result = execute('sha256sum ' + shellquote(path) + ' 2>&1');
+
+	if (!result.success || result.output == '')
+		return '—';
+
+	return split(result.output, ' ')[0] ?? '—';
+}
+
 function background(cmd) {
 	let result = execute(
 		'nohup ' + cmd +
@@ -147,6 +160,18 @@ function backupExists(version) {
 }
 
 const methods = {
+	is_busy: {
+		call: function() {
+			let result = execute(
+				'flock -n /tmp/rustdesk-updater.lock true 2>/dev/null'
+			);
+
+			return {
+				busy: !result.success
+			};
+		}
+	},
+
 	get_status: {
 		call: function() {
 			let hbbs = execute('pidof hbbs');
@@ -155,21 +180,20 @@ const methods = {
 			return {
 				hbbs_version: binaryVersion('/usr/bin/hbbs'),
 				hbbr_version: binaryVersion('/usr/bin/hbbr'),
+				hbbs_sha256: binarySha256('/usr/bin/hbbs'),
+				hbbr_sha256: binarySha256('/usr/bin/hbbr'),
 				hbbs_running: hbbs.success && hbbs.output != '',
 				hbbr_running: hbbr.success && hbbr.output != '',
 				running: hbbs.success && hbbs.output != '' &&
 					hbbr.success && hbbr.output != '',
 
 				last_check_time: stateValue('checked_at', 'Проверок пока нет'),
-				last_check_hbbs: stateValue('hbbs_version', '—'),
-				last_check_hbbr: stateValue('hbbr_version', '—'),
-				latest_version: stateValue('latest_version', '—'),
-				last_check_sha256: stateValue('sha256', '—'),
 				last_check_status: stateValue('status', 'unknown'),
 				last_check_message: stateValue('message', '—'),
+				latest_version: stateValue('latest_version', '—'),
+				latest_sha256: stateValue('sha256', '—'),
 
-				enabled: configValue('enabled', '1'),
-				auto_update: configValue('auto_update', '1'),
+				auto_install: configValue('auto_install', '1'),
 				frequency: configValue('frequency', 'daily'),
 				hour: configValue('hour', '3'),
 				minute: configValue('minute', '0'),
@@ -211,7 +235,8 @@ const methods = {
 				'e1=$(cat "$d/hbbs.sha256" 2>/dev/null) || continue; ' +
 				'e2=$(cat "$d/hbbr.sha256" 2>/dev/null) || continue; ' +
 				'[ "$h1" = "$e1" ] && [ "$h2" = "$e2" ] || continue; ' +
-				'echo "$v|$h1|$h2"; done | sort -r'
+				'c=$(cat "$d/comment" 2>/dev/null); ' +
+				'echo "$v|$h1|$h2|$c"; done | sort -r'
 			);
 
 			return {
@@ -308,7 +333,7 @@ const methods = {
 					output: 'Неверная дата'
 				};
 
-			let path = BASE + '/updater' + date + '.log';
+			let path = LOGS + '/updater' + date + '.log';
 
 			if (!access(path))
 				return {
@@ -324,6 +349,51 @@ const methods = {
 			return {
 				success: result.success,
 				output: result.output
+			};
+		}
+	},
+
+	list_logs: {
+		call: function() {
+			let result = execute(
+				'for f in ' + shellquote(LOGS) + '/updater*.log; do ' +
+				'[ -f "$f" ] || continue; ' +
+				'b=${f##*/}; b=${b#updater}; b=${b%.log}; ' +
+				'case "$b" in ""|*[!0-9.]*) continue;; esac; ' +
+				'echo "$b"; done | sort -r'
+			);
+
+			return {
+				success: result.success,
+				output: result.output
+			};
+		}
+	},
+
+	delete_components: {
+		call: function() {
+			let result = background(
+				shellquote(UPDATER) + ' delete'
+			);
+
+			return {
+				success: result.success,
+				output: result.success ?
+					'Удаление компонентов запущено' : result.output
+			};
+		}
+	},
+
+	reinstall: {
+		call: function() {
+			let result = background(
+				shellquote(UPDATER) + ' reinstall'
+			);
+
+			return {
+				success: result.success,
+				output: result.success ?
+					'Переустановка запущена' : result.output
 			};
 		}
 	},

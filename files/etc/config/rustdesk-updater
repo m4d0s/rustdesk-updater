@@ -1,6 +1,5 @@
 config updater 'main'
-	option enabled '1'
-	option auto_update '1'
+	option auto_install '1'
 	option frequency 'daily'
 	option hour '3'
 	option minute '0'

@@ -16,26 +16,19 @@ get_config() {
 exec 9>"$LOCK"
 flock -n 9 || exit 0
 
-ENABLED="$(get_config enabled)"
-AUTO_UPDATE="$(get_config auto_update)"
+AUTO_INSTALL="$(get_config auto_install)"
 FREQUENCY="$(get_config frequency)"
 HOUR="$(get_config hour)"
 WEEKDAY="$(get_config weekday)"
 
-ENABLED="${ENABLED:-1}"
-AUTO_UPDATE="${AUTO_UPDATE:-1}"
+AUTO_INSTALL="${AUTO_INSTALL:-1}"
 FREQUENCY="${FREQUENCY:-daily}"
 HOUR="${HOUR:-3}"
 WEEKDAY="${WEEKDAY:-1}"
 
-case "$ENABLED" in
+case "$AUTO_INSTALL" in
 	0|1) ;;
-	*) log "Invalid enabled value"; exit 1 ;;
-esac
-
-case "$AUTO_UPDATE" in
-	0|1) ;;
-	*) log "Invalid auto_update value"; exit 1 ;;
+	*) log "Invalid auto_install value"; exit 1 ;;
 esac
 
 case "$FREQUENCY" in

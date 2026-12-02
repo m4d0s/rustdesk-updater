@@ -16,6 +16,19 @@ var callBackups = rpc.declare({
 	expect: {}
 });
 
+var callListLogs = rpc.declare({
+	object: 'luci.rustdesk-updater',
+	method: 'list_logs',
+	expect: {}
+});
+
+var callLog = rpc.declare({
+	object: 'luci.rustdesk-updater',
+	method: 'get_log',
+	params: ['date'],
+	expect: {}
+});
+
 var callAction = rpc.declare({
 	object: 'luci.rustdesk-updater',
 	method: 'run_action',
@@ -30,17 +43,49 @@ var callRollback = rpc.declare({
 	expect: {}
 });
 
-var callLog = rpc.declare({
+var callDeleteComponents = rpc.declare({
 	object: 'luci.rustdesk-updater',
-	method: 'get_log',
-	params: ['date'],
+	method: 'delete_components',
+	expect: {}
+});
+
+var callReinstall = rpc.declare({
+	object: 'luci.rustdesk-updater',
+	method: 'reinstall',
+	expect: {}
+});
+
+var callIsBusy = rpc.declare({
+	object: 'luci.rustdesk-updater',
+	method: 'is_busy',
 	expect: {}
 });
 
 function notify(message, type) {
-	ui.addTimeLimitedNotification(
-		null, E('p', {}, [String(message || '')]), 5000, type || 'info'
-	);
+	var el = E('div', {
+		'class': 'rdu-toast rdu-toast-' + (type || 'info')
+	}, [E('p', {}, [String(message || '')])]);
+
+	document.body.appendChild(el);
+
+	var timer = setTimeout(function() {
+		if (el.parentNode) {
+			el.classList.add('rdu-toast-out');
+			setTimeout(function() {
+				if (el.parentNode)
+					el.parentNode.removeChild(el);
+			}, 400);
+		}
+	}, 5000);
+
+	el.addEventListener('click', function(ev) {
+		ev.stopPropagation();
+		if (el.parentNode)
+			el.parentNode.removeChild(el);
+		clearTimeout(timer);
+	});
+
+	return el;
 }
 
 function clearNode(node) {
@@ -80,6 +125,14 @@ function formatDate(date) {
 	return '' + y + m + d;
 }
 
+function parseDate(key) {
+	return new Date(
+		Number(key.slice(0, 4)),
+		Number(key.slice(4, 6)) - 1,
+		Number(key.slice(6, 8))
+	);
+}
+
 function localDate(date) {
 	return date.toLocaleDateString('ru-RU', {
 		day: '2-digit',
@@ -88,11 +141,27 @@ function localDate(date) {
 	});
 }
 
+function shortSha256(value) {
+	var h = String(value == null ? '' : value).trim().toLowerCase();
+
+	if (h.length <= 12)
+		return h || '—';
+
+	return h.slice(0, 6) + '...' + h.slice(-6);
+}
+
 function statusLine(label, value) {
 	return E('div', { 'class': 'rdu-status-row' }, [
 		E('span', { 'class': 'rdu-label' }, [label]),
 		E('strong', {}, [String(value == null ? '—' : value)])
 	]);
+}
+
+function box(title) {
+	var b = E('div', { 'class': 'rdu-box' });
+	var h = E('h3', {}, [title]);
+	b.appendChild(h);
+	return b;
 }
 
 function renderStatus(container, status) {
@@ -103,44 +172,40 @@ function renderStatus(container, status) {
 		return;
 	}
 
+	var boxEl = box(_('Состояние сервера'));
+
 	var services = E('div', { 'class': 'rdu-grid' });
 
 	[
-		{ name: 'HBBS', version: status.hbbs_version, running: status.hbbs_running },
-		{ name: 'HBBR', version: status.hbbr_version, running: status.hbbr_running }
+		{ name: 'HBBS', version: status.hbbs_version, sha256: status.hbbs_sha256 },
+		{ name: 'HBBR', version: status.hbbr_version, sha256: status.hbbr_sha256 }
 	].forEach(function(item) {
 		var card = E('div', { 'class': 'rdu-card' });
 
-		addText(card, 'h3', '', item.name);
+		card.appendChild(E('h3', {}, [item.name]));
 		card.appendChild(statusLine(_('Версия'), item.version));
-		card.appendChild(statusLine(_('Состояние'),
-			item.running ? _('Работает') : _('Остановлен')));
+		card.appendChild(statusLine(_('SHA256'), shortSha256(item.sha256)));
 
 		services.appendChild(card);
 	});
 
-	container.appendChild(services);
+	boxEl.appendChild(services);
 
 	var details = E('div', { 'class': 'rdu-card rdu-details' });
-	addText(details, 'h3', '', _('Последняя проверка'));
-
+	details.appendChild(E('h3', {}, [_('Последняя проверка')]));
 	details.appendChild(statusLine(_('Дата'), status.last_check_time));
-	details.appendChild(statusLine(_('HBBS'), status.last_check_hbbs));
-	details.appendChild(statusLine(_('HBBR'), status.last_check_hbbr));
-	details.appendChild(statusLine(_('Последняя версия'), status.latest_version));
-	details.appendChild(statusLine(_('Результат'), status.last_check_status));
-	details.appendChild(statusLine(_('SHA256'), status.last_check_sha256));
+	details.appendChild(statusLine(_('Результат'), status.last_check_message));
 
-	if (status.last_check_message)
-		addText(details, 'p', 'rdu-message', status.last_check_message);
-
-	container.appendChild(details);
+	boxEl.appendChild(details);
 
 	var actions = E('div', { 'class': 'rdu-actions' });
-	actions.appendChild(makeButton(_('Проверить обновления'), 'check', 'btn'));
-	actions.appendChild(makeButton(_('Установить обновление'), 'update', 'btn cbi-button-action'));
+	actions.appendChild(makeButton(_('Проверить обновления'), 'check', 'btn rdu-btn-primary'));
+	actions.appendChild(makeButton(_('Установить обновление'), 'update', 'btn rdu-btn-primary cbi-button-action'));
+	actions.appendChild(makeButton(_('Удалить компоненты'), 'delete', 'btn rdu-btn-delete'));
 
-	container.appendChild(actions);
+	boxEl.appendChild(actions);
+
+	container.appendChild(boxEl);
 }
 
 function renderBackups(container, result) {
@@ -154,15 +219,18 @@ function renderBackups(container, result) {
 
 	var lines = String(result.output || '').trim().split(/\r?\n/).filter(Boolean);
 
+	var boxEl = box(_('Резервные копии'));
+
 	if (!lines.length) {
-		addText(container, 'p', 'rdu-muted', _('Резервных копий пока нет'));
+		addText(boxEl, 'p', 'rdu-muted', _('Резервных копий пока нет'));
+		container.appendChild(boxEl);
 		return;
 	}
 
 	var table = E('table', { 'class': 'table rdu-backup-table' });
 	var head = E('tr', { 'class': 'tr' });
 
-	['Версия', 'SHA256 HBBS', 'SHA256 HBBR', 'Действие'].forEach(function(label) {
+	['Версия', 'SHA256 HBBS', 'SHA256 HBBR', 'Комментарий', 'Действие'].forEach(function(label) {
 		head.appendChild(E('th', { 'class': 'th' }, [label]));
 	});
 
@@ -173,14 +241,16 @@ function renderBackups(container, result) {
 	lines.forEach(function(line) {
 		var parts = line.split('|');
 
-		if (parts.length !== 3 || !/^\d+\.\d+\.\d+$/.test(parts[0]))
+		if (parts.length < 4 || !/^\d+\.\d+\.\d+$/.test(parts[0]))
 			return;
 
 		var row = E('tr', { 'class': 'tr' });
 
 		row.appendChild(E('td', { 'class': 'td' }, [parts[0]]));
-		row.appendChild(E('td', { 'class': 'td rdu-hash' }, [parts[1]]));
-		row.appendChild(E('td', { 'class': 'td rdu-hash' }, [parts[2]]));
+		row.appendChild(E('td', { 'class': 'td rdu-hash' }, [shortSha256(parts[1])]));
+		row.appendChild(E('td', { 'class': 'td rdu-hash' }, [shortSha256(parts[2])]));
+
+		row.appendChild(E('td', { 'class': 'td' }, [parts[3] || '—']));
 
 		var action = E('td', { 'class': 'td' });
 		action.appendChild(makeButton(_('Откатить'), 'rollback',
@@ -191,69 +261,164 @@ function renderBackups(container, result) {
 	});
 
 	table.appendChild(body);
-	container.appendChild(table);
+	boxEl.appendChild(table);
+	container.appendChild(boxEl);
 }
 
-function renderLogs(container, selectedDate, result) {
+function renderLogs(container, logDates, selectedDate, result) {
 	clearNode(container);
 
-	var dates = E('div', { 'class': 'rdu-date-list' });
-	var now = new Date();
+	var boxEl = box(_('Журнал обновлений'));
 
-	for (var i = 0; i < 10; i++) {
-		var date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
-		var key = formatDate(date);
-		var label = i === 0 ? _('Сегодня') :
-			(i === 1 ? _('Вчера') :
-			(i === 2 ? _('Позавчера') : localDate(date)));
+	var header = E('div', { 'class': 'rdu-log-header' });
 
-		dates.appendChild(makeButton(label, 'log-date',
-			key === selectedDate ? 'btn cbi-button-action' : 'btn',
-			{ 'data-date': key }));
+	var select = E('select', {
+		'id': 'rdu-log-select',
+		'class': 'rdu-log-select rdu-select-limited'
+	});
+
+	var btnRefresh = makeButton(_('Обновить'), 'refresh-logs', 'btn rdu-btn-primary');
+
+	var today = formatDate(new Date());
+
+	var limitedDates = logDates.slice(0, 14);
+
+	limitedDates.forEach(function(dateKey) {
+		var d = parseDate(dateKey);
+		var label = dateKey === today ? _('Сегодня') : localDate(d);
+		var opt = E('option', { 'value': dateKey }, [label]);
+		if (dateKey === selectedDate)
+			opt.selected = true;
+		select.appendChild(opt);
+	});
+
+	if (!limitedDates.length) {
+		addText(boxEl, 'p', 'rdu-muted', _('Журналов пока нет'));
+		container.appendChild(boxEl);
+		return;
 	}
 
-	container.appendChild(dates);
+	header.appendChild(select);
+	header.appendChild(btnRefresh);
+	boxEl.appendChild(header);
 
 	var output = E('pre', {
 		'class': 'rdu-log-output',
 		'id': 'rdu-log-output'
 	});
 
-	if (!result) {
-		output.textContent = _('Выберите дату для просмотра журнала');
-	}
-	else if (!result.success) {
-		output.textContent = result.output || _('Ошибка загрузки журнала');
-	}
-	else {
+	if (result && result.success) {
 		output.textContent = result.output || result.message ||
 			_('За эту дату журнал отсутствует');
+	} else if (result && !result.success) {
+		output.textContent = result.output || _('Ошибка загрузки журнала');
+	} else {
+		output.textContent = _('Выберите дату для просмотра журнала');
 	}
 
-	container.appendChild(output);
+	boxEl.appendChild(output);
+	container.appendChild(boxEl);
+
+	output.scrollTop = output.scrollHeight;
+	output.scrollLeft = 0;
+
+	btnRefresh.addEventListener('click', function() {
+		btnRefresh.disabled = true;
+		btnRefresh.classList.add('spinning');
+
+		callListLogs().then(function(value) {
+			var newDates = [];
+			if (value && value.success && value.output) {
+				newDates = String(value.output).trim().split(/\r?\n/).filter(Boolean);
+			}
+			renderLogs(container, newDates, selectedDate, currentLogResult);
+			btnRefresh.disabled = false;
+			btnRefresh.classList.remove('spinning');
+		}).catch(function(err) {
+			notify(String(err), 'error');
+			btnRefresh.disabled = false;
+			btnRefresh.classList.remove('spinning');
+		});
+	});
+
+	select.addEventListener('change', function() {
+		var dateKey = select.value;
+
+		callLog(dateKey).then(function(result) {
+			renderLogs(container, logDates, dateKey, result);
+		}).catch(function(err) {
+			renderLogs(container, logDates, dateKey, {
+				success: false,
+				output: String(err)
+			});
+		});
+	});
+}
+
+var currentLogResult = null;
+
+function setTerminalOutput(node, text) {
+	if (!node)
+		return;
+	var existing = node.textContent || '';
+	var line = existing ? (existing + '\n' + text) : text;
+	node.textContent = line;
+	node.scrollTop = node.scrollHeight;
+}
+
+function clearTerminalOutput(node) {
+	if (!node)
+		return;
+	node.textContent = _('Выполняется действие...');
+	node.scrollTop = node.scrollHeight;
 }
 
 return view.extend({
 	load: function() {
 		var today = formatDate(new Date());
 
-		return Promise.all([
-			callStatus().catch(function() { return null; }),
-			callBackups().catch(function() { return null; }),
-			callLog(today).catch(function(err) {
-				return {
-					success: false,
-					output: String(err)
-				};
-			})
-		]);
+		return callStatus().catch(function() { return null; }).then(function(status) {
+			return callBackups().catch(function() { return null; }).then(function(backups) {
+				return callListLogs().catch(function() {
+					return { success: true, output: '' };
+				}).then(function(logsResult) {
+					var dates = [];
+					if (logsResult && logsResult.success && logsResult.output) {
+						dates = String(logsResult.output).trim().split(/\r?\n/).filter(Boolean);
+					}
+
+					var selectedDate = dates.length ? dates[0] : today;
+
+					return callLog(selectedDate).then(function(logResult) {
+						return [
+							status,
+							backups,
+							{
+								success: logsResult ? logsResult.success : true,
+								output: logsResult ? logsResult.output : ''
+							},
+							logResult
+						];
+					});
+				});
+			});
+		});
 	},
 
 	render: function(data) {
 		var status = data[0];
 		var backups = data[1];
-		var selectedDate = formatDate(new Date());
-		var currentLog = data[2];
+		var logDatesResult = data[2];
+		var currentLog = data[3];
+
+		currentLogResult = currentLog;
+
+		var logDates = [];
+		if (logDatesResult && logDatesResult.success && logDatesResult.output) {
+			logDates = String(logDatesResult.output).trim().split(/\r?\n/).filter(Boolean);
+		}
+
+		var selectedDate = logDates.length ? logDates[0] : formatDate(new Date());
 
 		var m = new form.Map('rustdesk-updater',
 			_('RustDesk Server Updater'),
@@ -262,49 +427,50 @@ return view.extend({
 		var s = m.section(form.NamedSection, 'main', 'updater');
 		s.addremove = false;
 
-		s.tab('updater', _('Updater'));
-		s.tab('auto', _('Auto Update'));
-		s.tab('schedule', _('Schedule'));
-		s.tab('backups', _('Backups'));
+		s.tab('status', _('Status'));
+		s.tab('settings', _('Settings'));
 		s.tab('logs', _('Logs'));
 
 		var o;
 
-		o = s.taboption('updater', form.DummyValue, '_status',
+		// --- Status tab: состояние сервера + журнал ---
+		o = s.taboption('status', form.DummyValue, '_status',
 			_('Состояние сервера'));
 		o.rawhtml = true;
 		o.default = '<div id="rdu-status"></div>';
 
-		o = s.taboption('auto', form.Flag, 'enabled',
-			_('Автоматический режим'),
-			_('Разрешает запуск автоматического механизма обновлений.'));
+		o = s.taboption('status', form.DummyValue, '_logs',
+			_('Журнал обновлений'));
+		o.rawhtml = true;
+		o.default = '<div id="rdu-logs"></div>';
+
+		// --- Settings tab: автообновления + резервные копии ---
+		o = s.taboption('settings', form.Flag, 'auto_install',
+			_('Устанавливать автоматически'),
+			_('Включает автоматическую установку новой версии при обновлении по расписанию или при проверке обновлений. В ином случае новая версия устанавливается вручную.'));
 		o.default = '1';
 		o.rmempty = false;
 
-		o = s.taboption('auto', form.Flag, 'auto_update',
-			_('Автоматическая установка'),
-			_('Разрешает автоматическую установку найденной версии.'));
-		o.default = '1';
-		o.rmempty = false;
-
-		o = s.taboption('schedule', form.ListValue, 'frequency',
+		o = s.taboption('settings', form.ListValue, 'frequency',
 			_('Частота'));
 		o.value('disabled', _('Отключено'));
 		o.value('daily', _('Ежедневно'));
 		o.value('weekly', _('Еженедельно'));
 		o.default = 'daily';
 		o.rmempty = false;
+		o.htmlattr = { size: 4 };
 
-		o = s.taboption('schedule', form.ListValue, 'hour',
+		o = s.taboption('settings', form.ListValue, 'hour',
 			_('Час запуска'));
 		for (var h = 0; h < 24; h++)
 			o.value(String(h), String(h).padStart(2, '0') + ':00');
 		o.default = '3';
 		o.rmempty = false;
+		o.htmlattr = { size: 6, 'class': 'rdu-hour-select' };
 		o.depends('frequency', 'daily');
 		o.depends('frequency', 'weekly');
 
-		o = s.taboption('schedule', form.ListValue, 'weekday',
+		o = s.taboption('settings', form.ListValue, 'weekday',
 			_('День недели'));
 		[
 			['1', _('Понедельник')],
@@ -319,17 +485,13 @@ return view.extend({
 		});
 		o.default = '1';
 		o.rmempty = false;
+		o.htmlattr = { size: 4 };
 		o.depends('frequency', 'weekly');
 
-		o = s.taboption('backups', form.DummyValue, '_backups',
+		o = s.taboption('settings', form.DummyValue, '_backups',
 			_('Резервные копии'));
 		o.rawhtml = true;
-		o.default = '<div id="rdu-backups"></div>';
-
-		o = s.taboption('logs', form.DummyValue, '_logs',
-			_('Журнал обновлений'));
-		o.rawhtml = true;
-		o.default = '<div id="rdu-logs"></div>';
+		o.default = '<div id="rdu-backups-settings"></div>';
 
 		return m.render().then(function(node) {
 			node.insertBefore(E('link', {
@@ -338,17 +500,96 @@ return view.extend({
 			}), node.firstChild);
 
 			var statusNode = node.querySelector('#rdu-status');
-			var backupsNode = node.querySelector('#rdu-backups');
 			var logsNode = node.querySelector('#rdu-logs');
+			var backupsSettingsNode = node.querySelector('#rdu-backups-settings');
 
 			if (statusNode)
 				renderStatus(statusNode, status);
 
-			if (backupsNode)
-				renderBackups(backupsNode, backups);
-
 			if (logsNode)
-				renderLogs(logsNode, selectedDate, currentLog);
+				renderLogs(logsNode, logDates, selectedDate, currentLog);
+
+			if (backupsSettingsNode)
+				renderBackups(backupsSettingsNode, backups);
+
+			var actionButtonsSelector = '[data-rdu-action]';
+
+			function blockActions(blocked) {
+				node.querySelectorAll(actionButtonsSelector).forEach(function(btn) {
+					btn.disabled = blocked;
+				});
+				node.querySelectorAll(actionButtonsSelector + '.spinning').forEach(function(btn) {
+					if (blocked) {
+						btn.classList.add('spinning');
+					} else {
+						btn.classList.remove('spinning');
+					}
+				});
+			}
+
+			function refreshAllViews() {
+				return callStatus().then(function(value) {
+					status = value;
+					if (statusNode)
+						renderStatus(statusNode, status);
+					return callBackups();
+				}).then(function(value) {
+					backups = value;
+					if (backupsSettingsNode)
+						renderBackups(backupsSettingsNode, backups);
+					return callListLogs();
+				}).then(function(value) {
+					if (value && value.success && value.output) {
+						logDates = String(value.output).trim().split(/\r?\n/).filter(Boolean);
+					} else {
+						logDates = [];
+					}
+					if (logsNode) {
+						callLog(selectedDate).then(function(res) {
+							currentLogResult = res;
+							renderLogs(logsNode, logDates, selectedDate, res);
+						}).catch(function() {});
+					}
+				});
+			}
+
+			function pollLogUntilDone(actionName, maxSeconds) {
+				var startedAt = Date.now();
+				var actionLabel = actionName === 'delete' ? _('Удаление') : (actionName === 'reinstall' ? _('Переустановка') : _('Установка'));
+
+				notify(_('Выполняется ') + actionLabel + '. Журнал обновляется в реальном времени.', 'info');
+
+				function poll() {
+					if (Date.now() - startedAt >= maxSeconds * 1000) {
+						notify(_('Время ожидания истекло. Проверьте журнал.'), 'error');
+						blockActions(false);
+						return;
+					}
+
+					return callListLogs().then(function(value) {
+						if (value && value.success && value.output) {
+							logDates = String(value.output).trim().split(/\r?\n/).filter(Boolean);
+						} else {
+							logDates = [];
+						}
+						if (logsNode) {
+							callLog(selectedDate).then(function(res) {
+								currentLogResult = res;
+								renderLogs(logsNode, logDates, selectedDate, res);
+							}).catch(function() {});
+						}
+
+						return new Promise(function(resolve) {
+							setTimeout(resolve, 500);
+						}).then(poll);
+					}).catch(function(err) {
+						notify(String(err), 'error');
+						blockActions(false);
+					});
+				}
+
+				return poll();
+			}
 
 			node.addEventListener('click', function(ev) {
 				var button = ev.target.closest('[data-rdu-action]');
@@ -358,165 +599,268 @@ return view.extend({
 
 				var action = button.getAttribute('data-rdu-action');
 
-				if (action === 'check' || action === 'update') {
-					button.disabled = true;
-					button.classList.add('spinning');
+				if (action === 'refresh-logs') {
+					return;
+				}
 
-					callAction(action).then(function(result) {
-						notify(result.output || _('Запрос выполнен'),
-							result.success ? 'info' : 'error');
+				if (action === 'check') {
+					blockActions(true);
 
-						if (action === 'check') {
-							return callStatus().then(function(value) {
-								status = value;
-								renderStatus(statusNode, status);
-							});
+					callIsBusy().then(function(busyResult) {
+						if (busyResult && busyResult.busy) {
+							notify(_('Обновление или откат уже выполняется'), 'error');
+							blockActions(false);
+							return null;
 						}
+						return callAction(action).then(function(result) {
+						if (!result || !result.success) {
+							notify(_('Проверка обновлений не удалась'), 'error');
+							blockActions(false);
+							return;
+						}
+
+						return refreshAllViews().then(function() {
+							if (status && status.last_check_status === 'up_to_date') {
+								notify(_('Версия актуальна. Текущая версия установлена последней.'), 'info');
+							} else {
+								notify(_('Проверка обновлений завершена'), 'info');
+							}
+							blockActions(false);
+						});
 					}).catch(function(err) {
 						notify(String(err), 'error');
-					}).finally(function() {
-						button.disabled = false;
-						button.classList.remove('spinning');
+						blockActions(false);
+					});
+					});
+
+					return;
+				}
+
+				if (action === 'update' || action === 'delete') {
+					var confirmMsg = '';
+
+					if (action === 'delete') {
+						confirmMsg = _('Удалить установленные компоненты hbbs и hbbr? Резервная копия будет создана перед удалением.');
+					} else {
+						var installedVersion = status ? status.hbbs_version : null;
+						var latestVersion = status ? status.latest_version : null;
+
+						var versionsKnown = installedVersion && latestVersion &&
+							String(installedVersion) !== 'не найден' &&
+							String(installedVersion) !== 'неизвестно' &&
+							String(installedVersion) !== 'ошибка получения версии' &&
+							String(latestVersion) !== '—' &&
+							String(latestVersion) !== '' &&
+							String(latestVersion) !== 'undefined';
+
+						if (versionsKnown && String(installedVersion) === String(latestVersion)) {
+							// Актуальная версия уже установлена - переустановка
+							if (!confirm(_('Версия актуальна. Переустановить текущую версию?'))) {
+								blockActions(false);
+								return;
+							}
+
+							blockActions(true);
+							callReinstall().then(function(result) {
+								notify(
+									(result && result.success) ?
+										_('Переустановка запущена') :
+										(result && result.output) || _('Переустановка не удалась'),
+										(result && result.success) ? 'info' : 'error'
+								);
+								return pollLogUntilDone('reinstall', 300);
+							}).catch(function(err) {
+								notify(String(err), 'error');
+								blockActions(false);
+							});
+							return;
+						}
+
+						if (versionsKnown) {
+							confirmMsg = _('Обновить с версии ') + installedVersion +
+								_(' на версию ') + latestVersion + _('?');
+						} else {
+							confirmMsg = _('Установить версию ') + latestVersion + _('?');
+						}
+					}
+
+					if (confirmMsg && !confirm(confirmMsg)) {
+						blockActions(false);
+						return;
+					}
+
+					blockActions(true);
+
+					// Начинаем опрос журнала до завершения действия
+					var actionPromise;
+					if (action === 'update') {
+						actionPromise = callIsBusy().then(function(busyResult) {
+							if (busyResult && busyResult.busy) {
+								notify(_('Обновление или откат уже выполняется'), 'error');
+								blockActions(false);
+								return null;
+							}
+							return callAction(action);
+						});
+					} else {
+						actionPromise = callIsBusy().then(function(busyResult) {
+							if (busyResult && busyResult.busy) {
+								notify(_('Обновление или откат уже выполняется'), 'error');
+								blockActions(false);
+								return null;
+							}
+							return callDeleteComponents();
+						});
+					}
+
+					actionPromise.then(function(result) {
+						if (!result) {
+							blockActions(false);
+							return null;
+						}
+						notify(
+							action === 'update'
+								? (result && result.success ? _('Обновление запущено') : _('Не удалось запустить обновление'))
+								: (result && result.success ? _('Удаление компонентов запущено') : _('Не удалось запустить удаление')),
+							(result && result.success) ? 'info' : 'error'
+						);
+						return pollLogUntilDone(action, 300);
+					}).catch(function(err) {
+						notify(String(err), 'error');
+						blockActions(false);
 					});
 
 					return;
 				}
 
 				if (action === 'rollback') {
-						var version = button.getAttribute('data-version');
+					var version = button.getAttribute('data-version');
 
-						if (!confirm(_('Запустить откат на версию ') + version + '?'))
-								return;
-
-						button.disabled = true;
-
-						function delay(ms) {
-								return new Promise(function(resolve) {
-										setTimeout(resolve, ms);
-								});
-						}
-
-						function refreshRollbackViews(current) {
-								status = current;
-
-								if (statusNode)
-										renderStatus(statusNode, status);
-
-								return callBackups().then(function(value) {
-										backups = value;
-
-										if (backupsNode)
-												renderBackups(backupsNode, backups);
-								}).catch(function(err) {
-										if (backupsNode)
-												renderBackups(backupsNode, null);
-
-										notify(_('Не удалось обновить список резервных копий: ') +
-											String(err), 'error');
-								});
-						}
-
-						callStatus().then(function(before) {
-								if (!before)
-										throw new Error(_('Не удалось получить исходное состояние'));
-
-								var beforeState = JSON.stringify([
-										before.last_check_time,
-										before.last_check_status,
-										before.last_check_message
-								]);
-
-								return callRollback(version).then(function(result) {
-										if (!result || !result.success) {
-											notify(result && result.output ?
-												result.output : _('Не удалось запустить откат'), 'error');
-											return;
-										}
-
-										notify(result.output || _('Откат запущен'), 'info');
-
-										var startedAt = Date.now();
-
-										function pollRollback() {
-											if (Date.now() - startedAt >= 120000) {
-												return callStatus().then(function(current) {
-													return refreshRollbackViews(current);
-												}).then(function() {
-													notify(
-														_('Время ожидания отката истекло. Проверьте состояние сервера и журнал.'),
-														'error'
-													);
-												}).catch(function(err) {
-													notify(_('Не удалось проверить результат отката: ') +
-														String(err), 'error');
-													});
-											}
-
-											return callStatus().then(function(current) {
-												var currentState = JSON.stringify([
-														current.last_check_time,
-														current.last_check_status,
-														current.last_check_message
-													]);
-
-												if (currentState === beforeState ||
-														current.last_check_status === 'rolling_back') {
-													return delay(2000).then(pollRollback);
-												}
-
-												var state = current.last_check_status;
-
-												if (['rolled_back', 'error', 'up_to_date'].indexOf(state) < 0)
-													return delay(2000).then(pollRollback);
-
-												return refreshRollbackViews(current).then(function() {
-													var success =
-														(state === 'rolled_back' || state === 'up_to_date') &&
-														current.hbbs_version === version &&
-														current.hbbr_version === version &&
-														current.running;
-
-													if (success) {
-														notify(_('Откат на версию ') + version +
-															_(' завершён успешно'), 'info');
-													} else {
-														notify(
-															current.last_check_message ||
-															_('Откат завершился, но проверка версии или процессов не пройдена'),
-															'error'
-														);
-													}
-												});
-											}).catch(function() {
-												return delay(2000).then(pollRollback);
-											});
-										}
-
-										return delay(1000).then(pollRollback);
-								});
-						}).catch(function(err) {
-								notify(String(err), 'error');
-						}).finally(function() {
-								button.disabled = false;
-						});
-
+					if (!confirm(_('Запустить откат на версию ') + version + '?'))
 						return;
-					}
 
-				if (action === 'log-date') {
-					selectedDate = button.getAttribute('data-date');
+					blockActions(true);
 					button.disabled = true;
 
-					callLog(selectedDate).then(function(result) {
-						currentLog = result;
-						renderLogs(logsNode, selectedDate, currentLog);
+					function delay(ms) {
+						return new Promise(function(resolve) {
+							setTimeout(resolve, ms);
+						});
+					}
+
+					function refreshRollbackViews(current) {
+						status = current;
+
+						if (statusNode)
+							renderStatus(statusNode, status);
+
+						return callBackups().then(function(value) {
+							backups = value;
+
+							if (backupsSettingsNode)
+								renderBackups(backupsSettingsNode, backups);
+						}).catch(function(err) {
+							if (backupsSettingsNode)
+								renderBackups(backupsSettingsNode, null);
+
+							notify(_('Не удалось обновить список резервных копий: ') +
+								String(err), 'error');
+						});
+					}
+
+					callStatus().then(function(before) {
+						if (!before)
+							throw new Error(_('Не удалось получить исходное состояние'));
+
+						var beforeState = JSON.stringify([
+							before.last_check_time,
+							before.last_check_status,
+							before.last_check_message
+						]);
+
+						return callIsBusy().then(function(busyResult) {
+							if (busyResult && busyResult.busy) {
+								notify(_('Обновление или откат уже выполняется'), 'error');
+								blockActions(false);
+								return null;
+							}
+							return callRollback(version);
+						}).then(function(result) {
+							if (!result || !result.success) {
+								notify(result && result.output ?
+									result.output : _('Не удалось запустить откат'), 'error');
+								return;
+							}
+
+							notify(result.output || _('Откат запущен'), 'info');
+
+							var startedAt = Date.now();
+
+							function pollRollback() {
+								if (Date.now() - startedAt >= 120000) {
+									return callStatus().then(function(current) {
+										return refreshRollbackViews(current);
+									}).then(function() {
+										notify(
+											_('Время ожидания отката истекло. Проверьте состояние сервера и журнал.'),
+											'error'
+										);
+									}).catch(function(err) {
+										notify(_('Не удалось проверить результат отката: ') +
+											String(err), 'error');
+									});
+								}
+
+								return callStatus().then(function(current) {
+									var currentState = JSON.stringify([
+										current.last_check_time,
+										current.last_check_status,
+										current.last_check_message
+									]);
+
+									if (currentState === beforeState ||
+											current.last_check_status === 'rolling_back') {
+										return delay(2000).then(pollRollback);
+									}
+
+									var state = current.last_check_status;
+
+									if (['rolled_back', 'error', 'up_to_date'].indexOf(state) < 0)
+										return delay(2000).then(pollRollback);
+
+									return refreshRollbackViews(current).then(function() {
+										var success =
+											(state === 'rolled_back' || state === 'up_to_date') &&
+											current.hbbs_version === version &&
+											current.hbbr_version === version &&
+											current.running;
+
+										if (success) {
+											notify(_('Откат на версию ') + version +
+												_(' завершён успешно'), 'info');
+										} else {
+											notify(
+												current.last_check_message ||
+												_('Откат завершился, но проверка версии или процессов не пройдена'),
+												'error'
+											);
+										}
+									});
+								}).catch(function() {
+									return delay(2000).then(pollRollback);
+								});
+							}
+
+							return delay(1000).then(pollRollback);
+						});
 					}).catch(function(err) {
-						currentLog = {
-							success: false,
-							output: String(err)
-						};
-						renderLogs(logsNode, selectedDate, currentLog);
+						notify(String(err), 'error');
+					}).finally(function() {
+						blockActions(false);
+						button.disabled = false;
 					});
+
+					return;
 				}
 			});
 

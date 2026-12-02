@@ -9,8 +9,10 @@
                 "luci.rustdesk-updater": [
                     "get_status",
                     "get_log",
+                    "list_logs",
                     "get_backups",
-                    "get_backups_details"
+                    "get_backups_details",
+                    "is_busy"
                 ]
             }
         },
@@ -21,7 +23,9 @@
             "ubus": {
                 "luci.rustdesk-updater": [
                     "run_action",
-                    "rollback_version"
+                    "rollback_version",
+                    "delete_components",
+                    "reinstall"
                 ]
             }
         }
