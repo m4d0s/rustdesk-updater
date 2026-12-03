@@ -16,7 +16,8 @@ docker run -d --name "$name" --privileged "$img" /sbin/init >/dev/null
 trap 'docker rm -f "$name" >/dev/null 2>&1; rm -rf "$fx"' EXIT
 
 i=0
-until docker exec "$name" ubus list session >/dev/null 2>&1; do
+# Wait until the services this test talks to are up (netifd, rpcd).
+until docker exec "$name" sh -c 'ubus list session && ubus list network.interface.lan' >/dev/null 2>&1; do
 	i=$((i + 1)); [ $i -lt 60 ] || { echo "OpenWrt did not boot"; exit 1; }
 	sleep 1
 done
@@ -29,7 +30,8 @@ docker exec "$name" sh -c "
 	uci set network.lan.ipaddr=$ip
 	uci set network.lan.netmask=255.255.0.0
 	uci commit network
-	/etc/init.d/network reload"
+	for i in 1 2 3 4 5; do /etc/init.d/network reload && exit 0; sleep 2; done
+	exit 1"
 i=0
 until curl -s -o /dev/null --noproxy '*' "http://$ip/cgi-bin/luci/"; do
 	i=$((i + 1)); [ $i -lt 30 ] || { echo "LuCI is not reachable at $ip"; exit 1; }
