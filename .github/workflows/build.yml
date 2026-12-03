@@ -275,6 +275,8 @@ jobs:
         if: steps.plan.outputs.skip != 'true'
         with:
           path: dist
+          # Only the packages: e2e screenshots are artifacts too.
+          pattern: luci-app-rustdesk-updater*
           merge-multiple: true
 
       - name: Checksums
