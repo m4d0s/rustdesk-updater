@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+# Minimal procd service like the rustdesk-server package, for tests.
+# shellcheck disable=SC2034
+USE_PROCD=1
+START=99
+
+start_service() {
+	procd_open_instance hbbs
+	procd_set_param command /usr/bin/hbbs
+	procd_close_instance
+	procd_open_instance hbbr
+	procd_set_param command /usr/bin/hbbr
+	procd_close_instance
+}

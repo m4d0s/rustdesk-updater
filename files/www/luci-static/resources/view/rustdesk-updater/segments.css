@@ -241,3 +241,16 @@
 		font-size: 11px;
 	}
 }
+
+.rdu-log-line-error {
+	color: #d9534f;
+	font-weight: bold;
+}
+
+.rdu-log-line-warn {
+	color: #e69500;
+}
+
+.rdu-log-line-trace {
+	color: var(--text-color-secondary);
+}

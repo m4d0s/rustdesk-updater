@@ -10,7 +10,13 @@ const STATE = BASE + '/last-check.json';
 const LOCK = '/var/lock/rustdesk-updater.lock';
 const UPDATER = '/usr/libexec/rustdesk-updater';
 const PIDFILE = '/var/run/rustdesk-updater.pid';
+const STARTED = '/var/run/rustdesk-updater.started';
+const LAUNCH_ERR = '/var/run/rustdesk-updater.launch';
+const LAST_TASK = BASE + '/last-task.json';
+const PKG_VERSION_FILE = '/usr/share/rustdesk-updater/version';
 const RUN_ENV = 'RUSTDESK_UPDATER_SOURCE=luci ';
+/* Сколько ждать подтверждения, что фоновая задача запустилась, мс. */
+const START_TIMEOUT = 10000;
 
 /*
  * Выполняет команду и отдельно получает её код завершения.
@@ -68,8 +74,8 @@ function validVersion(value) {
 		match(value, /^[0-9]+\.[0-9]+\.[0-9]+$/) != null;
 }
 
-function readState() {
-	let raw = readfile(STATE);
+function readJson(path) {
+	let raw = readfile(path);
 
 	if (!raw)
 		return {};
@@ -84,6 +90,10 @@ function readState() {
 	}
 
 	return type(data) == 'object' ? data : {};
+}
+
+function readState() {
+	return readJson(STATE);
 }
 
 function stateValue(state, key, fallback) {
@@ -184,6 +194,22 @@ function busyMessage() {
 	return name ? 'Уже выполняется: ' + name : 'Обновление или откат уже выполняется';
 }
 
+/* Строка подтверждения запуска: "<token> running|busy|error <текст>". */
+function readStarted(token) {
+	let raw = trim(readfile(STARTED) ?? '');
+	let m = match(raw, /^([^ ]+) ([a-z]+) ?(.*)$/);
+
+	if (!m || m[1] != token)
+		return null;
+
+	return { state: m[2], text: m[3] };
+}
+
+/*
+ * Запускает задачу скрипта обновления в фоне и ждёт, пока она подтвердит
+ * запуск. До 1.3.5 задача запускалась через nohup, которого нет в busybox
+ * OpenWrt: LuCI сообщал «запущено», а скрипт не стартовал вовсе.
+ */
 function background(args) {
 	if (isBusy()) {
 		journal('WARN', 'Запуск «' + args + '» отклонён: ' + busyMessage());
@@ -194,18 +220,64 @@ function background(args) {
 		};
 	}
 
+	let token = trim(readfile('/proc/sys/kernel/random/uuid') ?? '');
+	if (!token)
+		token = sprintf('t%d', time());
+
 	journal('INFO', 'Запрошено из LuCI: ' + args);
 
+	/*
+	 * setsid отвязывает задачу от rpcd; если его нет, задача всё равно
+	 * уходит в фон. Ошибки запуска (до того, как скрипт откроет журнал)
+	 * попадают в LAUNCH_ERR.
+	 */
 	let result = execute(
-		RUN_ENV + 'nohup ' + shellquote(UPDATER) + ' ' + args +
-		' >/dev/null 2>&1 </dev/null &'
+		'cd / && : > ' + shellquote(LAUNCH_ERR) + ' && ' +
+		'export ' + RUN_ENV + 'RUSTDESK_UPDATER_TOKEN=' + shellquote(token) + ' && ' +
+		'( if command -v setsid >/dev/null 2>&1; then exec setsid ' +
+		shellquote(UPDATER) + ' ' + args + '; else exec ' +
+		shellquote(UPDATER) + ' ' + args + '; fi ) ' +
+		'</dev/null >/dev/null 2>>' + shellquote(LAUNCH_ERR) + ' &'
 	);
 
-	if (!result.success)
-		journal('ERROR', 'Не удалось запустить «' + args + '»: ' +
-			(result.output || 'код ' + result.exit_code));
+	if (!result.success) {
+		let msg = 'Не удалось запустить «' + args + '»: ' +
+			(result.output || 'код ' + result.exit_code);
+		journal('ERROR', msg);
+		return { success: false, output: msg };
+	}
 
-	return result;
+	let started = null;
+
+	for (let waited = 0; waited < START_TIMEOUT; waited += 200) {
+		started = readStarted(token);
+		if (started)
+			break;
+		sleep(200);
+	}
+
+	if (!started) {
+		let err = trim(readfile(LAUNCH_ERR) ?? '');
+		let msg = 'Задача «' + args + '» не запустилась за ' +
+			(START_TIMEOUT / 1000) + ' с' + (err ? ': ' + err : '');
+
+		journal('ERROR', msg);
+		return { success: false, output: msg };
+	}
+
+	if (started.state == 'busy') {
+		journal('WARN', 'Запуск «' + args + '» отклонён скриптом: ' + started.text);
+		return { success: false, busy: true, output: started.text || busyMessage() };
+	}
+
+	if (started.state != 'running') {
+		let msg = 'Задача «' + args + '» не запустилась: ' + started.text;
+		journal('ERROR', msg);
+		return { success: false, output: msg };
+	}
+
+	journal('INFO', 'Задача «' + args + '» подтвердила запуск, PID ' + started.text);
+	return { success: true, token: token, pid: int(started.text) };
 }
 
 function backgroundResult(args, startedMessage) {
@@ -214,6 +286,7 @@ function backgroundResult(args, startedMessage) {
 	return {
 		success: result.success,
 		busy: result.busy ?? false,
+		token: result.token ?? '',
 		output: result.success ? startedMessage : result.output
 	};
 }
@@ -279,7 +352,7 @@ const methods = {
 				installed: vs.version != null && vs.version == vr.version,
 				mismatch: mismatch,
 				/* Есть хотя бы один файл (в том числе повреждённая пара). */
-				present: access('/usr/bin/hbbs') || access('/usr/bin/hbbr'),
+				present: !!(access('/usr/bin/hbbs') || access('/usr/bin/hbbr')),
 				hbbs_sha256: binarySha256('/usr/bin/hbbs'),
 				hbbr_sha256: binarySha256('/usr/bin/hbbr'),
 				hbbs_running: hbbsRunning,
@@ -287,6 +360,9 @@ const methods = {
 				running: hbbsRunning && hbbrRunning,
 				busy: isBusy(),
 				busy_action: runningTask()?.action ?? '',
+				/* Результат последней завершённой задачи (код, время). */
+				last_task: readJson(LAST_TASK),
+				package_version: trim(readfile(PKG_VERSION_FILE) ?? ''),
 
 				last_check_time: stateValue(state, 'checked_at', 'Проверок пока нет'),
 				last_check_status: stateValue(state, 'status', 'unknown'),
@@ -438,7 +514,7 @@ const methods = {
 				};
 
 			let result = execute(
-				'tail -n 200 ' + shellquote(path)
+				'tail -n 500 ' + shellquote(path)
 			);
 
 			return {

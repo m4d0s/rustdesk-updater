@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-rustdesk-updater
-PKG_VERSION:=1.3.4
+PKG_VERSION:=1.3.5
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=m4d0s
@@ -60,6 +60,9 @@ define Package/$(PKG_NAME)/install
 	$(INSTALL_BIN) ./files/usr/libexec/rustdesk-updater $(1)/usr/libexec/rustdesk-updater
 	$(INSTALL_BIN) ./files/usr/libexec/rustdesk-updater-auto $(1)/usr/libexec/rustdesk-updater-auto
 	$(INSTALL_BIN) ./files/usr/libexec/rustdesk-updater-schedule $(1)/usr/libexec/rustdesk-updater-schedule
+
+	$(INSTALL_DIR) $(1)/usr/share/rustdesk-updater
+	echo "$(PKG_VERSION)-r$(PKG_RELEASE)" > $(1)/usr/share/rustdesk-updater/version
 
 	$(INSTALL_DIR) $(1)/usr/share/luci/menu.d
 	$(INSTALL_DATA) ./files/usr/share/luci/menu.d/luci-app-rustdesk-updater.json $(1)/usr/share/luci/menu.d/

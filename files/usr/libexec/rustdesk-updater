@@ -21,6 +21,12 @@ KEEP_LOGS=30
 MIN_WORK_KB=40960
 
 PIDFILE="/var/run/rustdesk-updater.pid"
+# LuCI passes RUSTDESK_UPDATER_TOKEN and waits for "<token> running|busy|error"
+# here to know that the task really started.
+STARTED="/var/run/rustdesk-updater.started"
+# Result of the last finished task (JSON), shown in LuCI.
+LAST_TASK="$ROOT/last-task.json"
+PKG_VERSION_FILE="/usr/share/rustdesk-updater/version"
 
 # Longest time one task may run before the watchdog stops it, seconds.
 # A download may take up to ~12 minutes (curl --retry 2 --max-time 240).
@@ -29,6 +35,7 @@ LIMIT_SHORT=300
 
 ACTION="${1:-}"
 SOURCE="${RUSTDESK_UPDATER_SOURCE:-shell}"
+TOKEN="${RUSTDESK_UPDATER_TOKEN:-}"
 STARTED_AT=""
 WATCHDOG=""
 FAILED=0
@@ -55,6 +62,8 @@ STAGE=""
 # Every part of the add-on (this script, the LuCI backend, the schedule
 # and the package scripts) writes to this one daily journal.
 log() {
+	# In debug mode the journal itself is not traced, only the work.
+	{ local xtrace=0; case "$-" in *x*) set +x; xtrace=1 ;; esac; } 2>/dev/null
 	local level="${1:-INFO}"
 	local func="${2:-}"
 	local line
@@ -62,6 +71,8 @@ log() {
 	line="[$(date '+%H:%M:%S')][${level}:${func}] $*"
 	echo "$line" >> "$LOG"
 	echo "$line"
+	[ "$xtrace" = "1" ] && set -x
+	return 0
 }
 
 action_name() {
@@ -84,19 +95,75 @@ source_name() {
 	esac
 }
 
-# Runs a command with a time limit when busybox has "timeout".
-if command -v timeout >/dev/null 2>&1; then
-	run_limited() {
-		local limit="$1"
-		shift
-		timeout "$limit" "$@"
-	}
-else
-	run_limited() {
-		shift
-		"$@"
-	}
-fi
+# Runs a command with a time limit. The default OpenWrt busybox has no
+# "timeout" applet, so the limit is enforced here. Exit code 124 means
+# the command was stopped by the limit.
+run_limited() {
+	local limit="$1" pid killer rc
+	shift
+
+	"$@" &
+	pid=$!
+	(
+		trap - EXIT HUP INT TERM
+		exec 9>&-
+		sleep "$limit"
+		kill -TERM "$pid" 2>/dev/null && touch "$WORK/.timeout.$pid"
+		sleep 3
+		kill -KILL "$pid" 2>/dev/null
+	) </dev/null >/dev/null 2>&1 &
+	killer=$!
+
+	wait "$pid"
+	rc=$?
+	kill_tree "$killer"
+
+	if [ -e "$WORK/.timeout.$pid" ]; then
+		rm -f "$WORK/.timeout.$pid"
+		return 124
+	fi
+	return "$rc"
+}
+
+# Kills $1 and its direct children (a helper subshell and its "sleep").
+kill_tree() {
+	local p
+	for p in $(children_of "$1"); do
+		kill "$p" 2>/dev/null
+	done
+	kill "$1" 2>/dev/null
+}
+
+# Runs a command with a time limit and writes its exit code and output to
+# the journal. usage: run_logged LIMIT FUNC DESCRIPTION CMD...
+run_logged() {
+	local limit="$1" func="$2" what="$3" out rc
+	shift 3
+
+	out="$WORK/.out.$$"
+	run_limited "$limit" "$@" </dev/null >"$out" 2>&1 9>&-
+	rc=$?
+
+	if [ "$rc" -eq 0 ]; then
+		log INFO "$func" "$what: успешно"
+	elif [ "$rc" -eq 124 ]; then
+		log ERROR "$func" "$what: не завершилось за $limit с, прервано"
+	else
+		log WARN "$func" "$what: код $rc"
+	fi
+	log_output "$func" "$out"
+	rm -f "$out"
+	return "$rc"
+}
+
+# Copies the last lines of a command output file into the journal.
+log_output() {
+	local func="$1" file="$2" line
+	[ -s "$file" ] || return 0
+	tail -n 20 "$file" | while IFS= read -r line; do
+		log INFO "$func" "  | $line" >/dev/null
+	done
+}
 
 # Prints the PIDs whose parent is $1.
 children_of() {
@@ -156,6 +223,7 @@ acquire_lock() {
 	if updater_alive "$pid"; then
 		log WARN lock "Отклонено: $(action_name "$ACTION") ($(source_name "$SOURCE")); уже выполняется $(action_name "$act") (PID $pid)"
 		echo "Уже выполняется: $(action_name "$act")"
+		report_started busy "Уже выполняется: $(action_name "$act")"
 		return 1
 	fi
 
@@ -167,6 +235,7 @@ acquire_lock() {
 
 	log ERROR lock "Не удалось захватить блокировку"
 	echo "Не удалось захватить блокировку"
+	report_started error "Не удалось захватить блокировку"
 	return 1
 }
 
@@ -211,6 +280,33 @@ stop_watchdog() {
 	WATCHDOG=""
 }
 
+# Tells LuCI whether the task it launched has started: "<token> <state> <text>".
+report_started() {
+	[ -n "$TOKEN" ] || return 0
+	printf '%s %s %s\n' "$TOKEN" "$1" "${2:-}" > "$STARTED.tmp" &&
+		mv -f "$STARTED.tmp" "$STARTED"
+}
+
+# Saves the result of the finished task for LuCI.
+write_last_task() {
+	jq -n \
+		--arg token "$TOKEN" \
+		--arg action "$ACTION" \
+		--arg arg "$ARG" \
+		--arg source "$SOURCE" \
+		--argjson pid "$$" \
+		--argjson code "$1" \
+		--arg started "$(date -d "@$STARTED_AT" '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" \
+		--arg finished "$(date '+%Y-%m-%d %H:%M:%S')" \
+		--argjson duration "$(($(date +%s) - STARTED_AT))" \
+		'{
+			token: $token, action: $action, arg: $arg, source: $source,
+			pid: $pid, exit_code: $code, started_at: $started,
+			finished_at: $finished, duration: $duration
+		}' > "$LAST_TASK.tmp" 2>/dev/null &&
+		mv -f "$LAST_TASK.tmp" "$LAST_TASK"
+}
+
 on_signal() {
 	trap '' HUP INT TERM
 	log ERROR main "Задача прервана сигналом $1"
@@ -236,10 +332,11 @@ on_exit() {
 	fi
 
 	if [ "$rc" -eq 0 ]; then
-		log INFO main "=== Завершено: $(action_name "$ACTION"), $(($(date +%s) - STARTED_AT)) с ==="
+		log INFO main "=== Завершено: $(action_name "$ACTION"), код 0, $(($(date +%s) - STARTED_AT)) с ==="
 	else
-		log ERROR main "=== Завершено с ошибкой (код $rc): $(action_name "$ACTION"), $(($(date +%s) - STARTED_AT)) с ==="
+		log ERROR main "=== Завершено с ошибкой: $(action_name "$ACTION"), код $rc, $(($(date +%s) - STARTED_AT)) с ==="
 	fi
+	write_last_task "$rc" || log WARN main "Не удалось записать результат задачи в $LAST_TASK"
 
 	read -r pid act 2>/dev/null < "$PIDFILE"
 	[ "$pid" = "$$" ] && rm -f "$PIDFILE"
@@ -406,13 +503,15 @@ check_release() {
 
 	detect_arch || return 1
 
-	curl -fsSL --connect-timeout 8 --max-time 15 \
+	log INFO check_release "Запрос $API (сборка $ARCH)"
+	if ! run_logged 30 check_release "Запрос к GitHub API" \
+		curl -fsSL --connect-timeout 8 --max-time 15 \
 		-H 'Accept: application/vnd.github+json' \
 		-H 'X-GitHub-Api-Version: 2022-11-28' \
-		"$API" -o "$WORK/release.json" || {
-			fail "GitHub API недоступен"
-			return 1
-		}
+		"$API" -o "$WORK/release.json"; then
+		fail "GitHub API недоступен (см. вывод curl выше)"
+		return 1
+	fi
 
 	TAG="$(jq -r '.tag_name // empty' "$WORK/release.json")"
 	digest="$(jq -r \
@@ -556,7 +655,7 @@ save_current_backup() {
 		return 1
 	}
 
-	log INFO save_current_backup "Создана резервная копия $CURRENT"
+	log INFO save_current_backup "Создана резервная копия $CURRENT в $dir"
 	return 0
 }
 
@@ -622,10 +721,12 @@ stop_rustdesk() {
 	any_running || return 0
 
 	if [ -x "$INIT" ]; then
-		log INFO stop_rustdesk "Остановка службы RustDesk Server"
-		run_limited 60 "$INIT" stop </dev/null >/dev/null 2>&1 9>&- ||
-			log WARN stop_rustdesk "Команда $INIT stop завершилась с ошибкой"
-		wait_stopped 20 && return 0
+		log INFO stop_rustdesk "Остановка службы RustDesk Server (PID hbbs: $(pidof hbbs), hbbr: $(pidof hbbr))"
+		run_logged 60 stop_rustdesk "$INIT stop" "$INIT" stop
+		if wait_stopped 20; then
+			log INFO stop_rustdesk "hbbs и hbbr остановлены"
+			return 0
+		fi
 	else
 		log WARN stop_rustdesk "$INIT не найден; останавливаю процессы напрямую"
 	fi
@@ -640,7 +741,10 @@ stop_rustdesk() {
 	log WARN stop_rustdesk "Процессы не завершились (PID $pids); отправляю KILL"
 	# shellcheck disable=SC2086
 	[ -n "$pids" ] && kill -KILL $pids 2>/dev/null
-	wait_stopped 5 && return 0
+	if wait_stopped 5; then
+		log INFO stop_rustdesk "hbbs и hbbr остановлены"
+		return 0
+	fi
 
 	log ERROR stop_rustdesk "Процессы hbbs/hbbr не остановились (PID $(pidof hbbs hbbr))"
 	return 1
@@ -655,18 +759,19 @@ start_rustdesk() {
 	fi
 
 	log INFO start_rustdesk "Запуск службы RustDesk Server"
-	run_limited 60 "$INIT" start </dev/null >/dev/null 2>&1 9>&- || {
-		log WARN start_rustdesk "Команда $INIT start завершилась с ошибкой"
-		return 1
-	}
+	run_logged 60 start_rustdesk "$INIT start" "$INIT" start || return 1
 
 	# Give procd a moment to spawn both daemons.
 	while [ "$i" -lt 10 ]; do
 		sleep 1
-		running && return 0
+		if running; then
+			log INFO start_rustdesk "hbbs (PID $(pidof hbbs)) и hbbr (PID $(pidof hbbr)) работают"
+			return 0
+		fi
 		i=$((i + 1))
 	done
 
+	log WARN start_rustdesk "Через 10 с после запуска службы работают не оба процесса (hbbs: $(pidof hbbs || echo нет), hbbr: $(pidof hbbr || echo нет))"
 	return 1
 }
 
@@ -707,6 +812,7 @@ deploy_pair() {
 	fi
 
 	any_running && was_running=1
+	log INFO deploy_pair "Установка версии $target: прежняя пара $([ "$had_old" = "1" ] && echo есть || echo отсутствует), служба $([ "$was_running" = "1" ] && echo работает || echo остановлена)"
 
 	if ! stop_rustdesk; then
 		start_rustdesk >/dev/null 2>&1
@@ -723,7 +829,13 @@ deploy_pair() {
 	rm -f "$BIN_DIR/.hbbs.new" "$BIN_DIR/.hbbr.new"
 
 	if [ "$ok" = "1" ]; then
-		verify_pair "$BIN_DIR/hbbs" "$BIN_DIR/hbbr" "$target" || ok=0
+		log INFO deploy_pair "Файлы $BIN_DIR/hbbs и $BIN_DIR/hbbr заменены"
+		if ! verify_pair "$BIN_DIR/hbbs" "$BIN_DIR/hbbr" "$target"; then
+			log ERROR deploy_pair "После замены версии не совпадают с $target (hbbs: $(get_version "$BIN_DIR/hbbs"), hbbr: $(get_version "$BIN_DIR/hbbr"))"
+			ok=0
+		fi
+	else
+		log ERROR deploy_pair "Не удалось записать файлы в $BIN_DIR"
 	fi
 
 	# Keep the service state the user had: a running server must come back
@@ -822,6 +934,7 @@ install_release() {
 
 	read_installed_or_missing || return 1
 	previous="$CURRENT"
+	log INFO install_release "Установлено: ${previous:-нет}$([ "$BROKEN" = "1" ] && echo ' (повреждено)'), последняя версия: $VERSION, режим: $([ "$force" = "1" ] && echo переустановка || echo обновление)"
 
 	if [ -n "$previous" ] && [ "$force" != "1" ]; then
 		if [ "$previous" = "$VERSION" ]; then
@@ -851,15 +964,19 @@ install_release() {
 	write_state "updating" "Загрузка версии $VERSION"
 	log INFO install_release "Загрузка $ASSET версии $VERSION"
 
-	curl -fsSL --retry 2 --connect-timeout 15 --max-time 240 \
-		"$URL" -o "$WORK/$ASSET" || {
-			fail "Не удалось загрузить архив"
-			return 1
-		}
+	log INFO install_release "URL: $URL"
+	if ! run_logged 900 install_release "Загрузка архива" \
+		curl -fsSL --retry 2 --connect-timeout 15 --max-time 240 \
+		"$URL" -o "$WORK/$ASSET"; then
+		fail "Не удалось загрузить архив (см. вывод curl выше)"
+		return 1
+	fi
 
 	actual="$(sha256sum "$WORK/$ASSET" | awk '{print $1}')"
+	log INFO install_release "Загружено $(file_kb "$WORK/$ASSET") КиБ, SHA256 $actual"
 
 	if [ "$actual" != "$EXPECTED" ]; then
+		log ERROR install_release "Ожидался SHA256 $EXPECTED"
 		fail "SHA256 архива не совпадает. Установка отменена"
 		return 1
 	fi
@@ -921,6 +1038,7 @@ extract_binary() {
 	}
 
 	chmod 755 "$WORK/$name"
+	log INFO extract_binary "Извлечён $entry ($(file_kb "$WORK/$name") КиБ, версия $(get_version "$WORK/$name" || echo ?))"
 }
 
 do_update() {
@@ -1069,6 +1187,9 @@ do_delete() {
 		fail "Не удалось удалить бинарники из $BIN_DIR"
 		return 1
 	fi
+	log INFO do_delete "Файлы $BIN_DIR/hbbs и $BIN_DIR/hbbr удалены"
+	[ -x "$INIT" ] && "$INIT" enabled 2>/dev/null &&
+		log INFO do_delete "Служба rustdesk-server остаётся в автозапуске; после установки она запустится снова"
 
 	if [ -n "$CURRENT" ]; then
 		write_state "deleted" "Компоненты версии $CURRENT удалены (резервная копия сохранена)"
@@ -1096,15 +1217,21 @@ if [ "$ACTION" = "journal" ]; then
 	exit 0
 fi
 
+ARG="${2:-}"
+
 case "$ACTION" in
 	check|update|reinstall|auto|delete) ;;
 	rollback)
-		if [ -z "$2" ]; then
+		if [ -z "$ARG" ]; then
+			log ERROR main "Откат запрошен без номера версии ($(source_name "$SOURCE"))" >/dev/null
+			report_started error "Не указана версия для отката"
 			echo "Укажи версию для отката"
 			exit 2
 		fi
 		;;
 	*)
+		log ERROR main "Неизвестная команда «$ACTION» ($(source_name "$SOURCE"))" >/dev/null
+		report_started error "Неизвестная команда: $ACTION"
 		echo "Использование: $0 {check|update|reinstall|auto|rollback X.Y.Z|delete|journal LEVEL SOURCE MESSAGE}"
 		exit 2
 		;;
@@ -1115,6 +1242,11 @@ esac
 [ -t 2 ] || exec 2>>"$LOG"
 
 acquire_lock || exit 1
+report_started running "$$"
+
+# Debug mode (Settings → "Подробный журнал"): every shell command of the
+# task is traced into the journal.
+DEBUG="$(uci -q get rustdesk-updater.main.debug)"
 
 trap on_exit EXIT
 trap 'on_signal HUP' HUP
@@ -1123,7 +1255,14 @@ trap 'on_signal TERM' TERM
 
 printf '%s %s\n' "$$" "$ACTION" > "$PIDFILE"
 STARTED_AT="$(date +%s)"
-log INFO main "=== Запуск: $(action_name "$ACTION")${2:+ $2} ($(source_name "$SOURCE"), PID $$) ==="
+log INFO main "=== Запуск: $(action_name "$ACTION")${ARG:+ $ARG} ($(source_name "$SOURCE"), PID $$) ==="
+log INFO main "Дополнение $(cat "$PKG_VERSION_FILE" 2>/dev/null || echo '?'), $(. /etc/openwrt_release 2>/dev/null; echo "${DISTRIB_DESCRIPTION:-OpenWrt ?}"), $(uname -m); свободно: $WORK $(free_kb "$WORK") КиБ, $BIN_DIR $(free_kb "$BIN_DIR") КиБ, $ROOT $(free_kb "$ROOT") КиБ"
+if [ "$DEBUG" = "1" ]; then
+	log INFO main "Включён подробный журнал: трассировка команд (строки с «+»)"
+	PS4='+ '
+	exec 2>>"$LOG"
+	set -x
+fi
 
 case "$ACTION" in
 	update|reinstall|auto) start_watchdog "$LIMIT_LONG" ;;
@@ -1146,7 +1285,7 @@ case "$ACTION" in
 		do_auto
 		;;
 	rollback)
-		do_rollback "$2"
+		do_rollback "$ARG"
 		;;
 	delete)
 		do_delete

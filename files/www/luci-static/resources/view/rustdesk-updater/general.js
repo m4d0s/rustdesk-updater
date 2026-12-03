@@ -59,10 +59,13 @@ var TASK_NAMES = {
 	delete: _('удаление компонентов')
 };
 var POLL_INTERVAL = 1500;
-/* Дольше максимального времени работы скрипта (загрузка до ~13 минут). */
+/* Дольше максимального времени работы скрипта (сторож прерывает через 18 минут). */
 var POLL_TIMEOUT = 1200000;
-/* Сколько ждать, пока фоновая задача запишет первое состояние. */
-var START_GRACE = 20000;
+/*
+ * Сколько ждать результата задачи после того, как блокировка снята:
+ * если результата нет, задача была убита, не успев его записать.
+ */
+var RESULT_GRACE = 6000;
 
 function notify(message, type) {
 	var el = E('div', {
@@ -176,6 +179,41 @@ function statusLine(label, value, title) {
 	]);
 }
 
+function describeTask(task) {
+	if (!task || !task.action)
+		return null;
+
+	var name = TASK_NAMES[task.action] || task.action;
+	var code = Number(task.exit_code);
+	var text = name + (task.arg ? ' ' + task.arg : '') + ': ' +
+		(code === 0 ? _('успешно') : _('ошибка, код %s').format(task.exit_code));
+
+	if (task.finished_at)
+		text += ', ' + task.finished_at;
+	if (task.duration != null)
+		text += ' (' + task.duration + ' ' + _('с') + ')';
+
+	return text;
+}
+
+/* Раскрашивает строки журнала по уровню. */
+function fillLog(pre, text) {
+	clearNode(pre);
+
+	String(text).split('\n').forEach(function(line) {
+		var cls = '';
+
+		if (/^\++ /.test(line))
+			cls = 'rdu-log-line-trace';
+		else if (/\[ERROR:/.test(line))
+			cls = 'rdu-log-line-error';
+		else if (/\[WARN:/.test(line))
+			cls = 'rdu-log-line-warn';
+
+		pre.appendChild(E('span', cls ? { 'class': cls } : {}, [line + '\n']));
+	});
+}
+
 function box(title) {
 	return E('div', { 'class': 'rdu-box' }, [E('h3', {}, [title])]);
 }
@@ -236,6 +274,11 @@ function renderStatus(container, status) {
 	if (status.arch)
 		details.appendChild(statusLine(_('Сборка'), status.arch));
 	details.appendChild(statusLine(_('Результат'), status.last_check_message));
+	var lastTask = describeTask(status.last_task);
+	if (lastTask)
+		details.appendChild(statusLine(_('Последняя задача'), lastTask));
+	if (status.package_version)
+		details.appendChild(statusLine(_('Версия дополнения'), status.package_version));
 	if (status.busy)
 		details.appendChild(statusLine(_('Выполняется'),
 			TASK_NAMES[status.busy_action] || _('задача обновления')));
@@ -408,6 +451,12 @@ return view.extend({
 		o.rmempty = false;
 		o.depends('frequency', 'weekly');
 
+		o = s.taboption('settings', form.Flag, 'debug',
+			_('Подробный журнал (отладка)'),
+			_('Записывает в журнал каждую команду задачи (строки с «+»). Включайте, чтобы разобраться в проблеме; журнал заметно вырастет.'));
+		o.default = '0';
+		o.rmempty = false;
+
 		o = s.taboption('settings', form.DummyValue, '_backups');
 		o.rawhtml = true;
 		o.default = '<div id="rdu-backups-settings"></div>';
@@ -486,8 +535,10 @@ return view.extend({
 
 				var output = E('pre', { 'class': 'rdu-log-output' });
 
-				if (currentLog && currentLog.success)
-					output.textContent = currentLog.output || currentLog.message ||
+				if (currentLog && currentLog.success && currentLog.output)
+					fillLog(output, currentLog.output);
+				else if (currentLog && currentLog.success)
+					output.textContent = currentLog.message ||
 						_('За эту дату журнал отсутствует');
 				else if (currentLog)
 					output.textContent = currentLog.output || _('Ошибка загрузки журнала');
@@ -533,42 +584,59 @@ return view.extend({
 				});
 			}
 
-			/* Опрашивает журнал, пока фоновая задача держит блокировку. */
 			/*
-			 * Опрашивает журнал, пока задача держит блокировку.
-			 * beforeStamp — время последней записи состояния до запуска: задача
-			 * считается завершённой, только когда блокировка снята И состояние
-			 * обновилось (иначе медленный старт процесса принимался за конец
-			 * и показывался старый результат).
+			 * Опрашивает журнал и состояние, пока задача не закончится.
+			 * token — метка запуска, которую вернул бэкенд: задача считается
+			 * завершённой, когда её результат (last_task) появился в состоянии.
+			 * Без метки (задачу запустил кто-то другой) ждём снятия блокировки.
 			 */
-			function waitForCompletion(onDone, beforeStamp) {
+			function waitForCompletion(onDone, token) {
 				var startedAt = Date.now();
+				var idleSince = null;
+
+				function finished(current) {
+					var task = current && current.last_task;
+
+					if (token)
+						return !!(task && task.token === token);
+
+					return !current.busy;
+				}
 
 				function poll() {
 					return refreshLog().then(function() {
 						return callStatus();
 					}).then(function(current) {
-						var elapsed = Date.now() - startedAt;
+						var now = Date.now();
 
 						if (current) {
 							status = current;
 							drawStatus();
 						}
 
-						if (current && current.busy) {
-							if (elapsed >= POLL_TIMEOUT) {
-								notify(_('Задача выполняется слишком долго. Проверьте журнал.'), 'error');
-								return;
-							}
-							return delay(POLL_INTERVAL).then(poll);
+						if (current && finished(current))
+							return refreshAll().then(function() {
+								onDone(current.last_task);
+							});
+
+						if (now - startedAt >= POLL_TIMEOUT) {
+							notify(_('Задача выполняется слишком долго. Проверьте журнал.'), 'error');
+							return;
 						}
 
-						if (beforeStamp != null && current &&
-						    current.last_check_time === beforeStamp &&
-						    elapsed < START_GRACE)
-							return delay(POLL_INTERVAL).then(poll);
+						if (current && !current.busy) {
+							if (idleSince == null)
+								idleSince = now;
+							else if (now - idleSince >= RESULT_GRACE) {
+								notify(_('Задача завершилась, не записав результат (возможно, была прервана). Проверьте журнал.'), 'error');
+								return refreshAll();
+							}
+						}
+						else {
+							idleSince = null;
+						}
 
-						return refreshAll().then(onDone);
+						return delay(POLL_INTERVAL).then(poll);
 					}, function() {
 						return delay(POLL_INTERVAL).then(poll);
 					});
@@ -577,26 +645,25 @@ return view.extend({
 				return delay(1000).then(poll);
 			}
 
-			function reportResult(successStates, successMessage) {
+			function reportResult(task, successStates, successMessage) {
 				var state = status ? status.last_check_status : null;
+				var message = status && status.last_check_message;
+				var code = task ? Number(task.exit_code) : 0;
 
-				if (successStates.indexOf(state) >= 0)
-					notify(successMessage || status.last_check_message, 'info');
+				if (code !== 0)
+					notify((message || _('Задача завершилась с ошибкой.')) + ' ' +
+						_('(код %s, подробности в журнале)').format(task.exit_code), 'error');
+				else if (successStates.indexOf(state) >= 0)
+					notify(successMessage || message, 'info');
 				else
-					notify((status && status.last_check_message) ||
-						_('Задача завершилась с ошибкой. Проверьте журнал.'), 'error');
+					notify(message || _('Задача завершена. Проверьте журнал.'), 'info');
 			}
 
 			function runBackground(start, successStates, successMessage) {
 				setBusy(true);
 				followLatest = true;
 
-				var beforeStamp = status ? status.last_check_time : null;
-
-				return callStatus().then(function(current) {
-					if (current)
-						beforeStamp = current.last_check_time;
-				}, function() {}).then(start).then(function(result) {
+				return Promise.resolve().then(start).then(function(result) {
 					if (result && result.busy) {
 						notify(result.output, 'error');
 						/* Задачу уже выполняет кто-то другой — следим за ней. */
@@ -610,9 +677,9 @@ return view.extend({
 
 					notify(result.output, 'info');
 
-					return waitForCompletion(function() {
-						reportResult(successStates, successMessage);
-					}, beforeStamp);
+					return waitForCompletion(function(task) {
+						reportResult(task, successStates, successMessage);
+					}, result.token);
 				}).catch(function(err) {
 					notify(String(err), 'error');
 				}).finally(function() {
