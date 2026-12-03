@@ -1,7 +1,7 @@
 #!/usr/bin/env ucode
 'use strict';
 
-import { popen, access, readfile } from 'fs';
+import { popen, access, readfile, open } from 'fs';
 
 const BASE = '/opt/rustdesk-updater';
 const BACKUPS = BASE + '/backups';
@@ -9,6 +9,8 @@ const LOGS = BASE + '/logs';
 const STATE = BASE + '/last-check.json';
 const LOCK = '/var/lock/rustdesk-updater.lock';
 const UPDATER = '/usr/libexec/rustdesk-updater';
+const PIDFILE = '/var/run/rustdesk-updater.pid';
+const RUN_ENV = 'RUSTDESK_UPDATER_SOURCE=luci ';
 
 /*
  * Выполняет команду и отдельно получает её код завершения.
@@ -119,25 +121,89 @@ function binarySha256(path) {
 	return split(result.output, ' ')[0] ?? '—';
 }
 
+/* Пишет строку в общий журнал дополнения (тот же файл, что у скрипта). */
+function journal(level, message) {
+	let t = localtime();
+	let path = sprintf('%s/updater%04d%02d%02d.log', LOGS, t.year, t.mon, t.mday);
+	let f = open(path, 'a');
+
+	if (!f)
+		return;
+
+	f.write(sprintf('[%02d:%02d:%02d][%s:luci] %s\n',
+		t.hour, t.min, t.sec, level, message));
+	f.close();
+}
+
+/*
+ * Задача, которая сейчас выполняется: { pid, action } или null.
+ * Задачей считается только живой процесс скрипта обновления из PID-файла,
+ * а не любой процесс, случайно унаследовавший файл блокировки.
+ */
+function runningTask() {
+	let raw = trim(readfile(PIDFILE) ?? '');
+	let m = match(raw, /^([0-9]+)[ \t]*([a-z]*)$/);
+
+	if (!m)
+		return null;
+
+	let alive = execute(
+		'tr "\\000" " " < /proc/' + m[1] + '/cmdline 2>/dev/null | ' +
+		'grep -q "libexec/rustdesk-updater "'
+	);
+
+	if (!alive.success)
+		return null;
+
+	return { pid: int(m[1]), action: m[2] };
+}
+
 function isBusy() {
 	if (!access(LOCK))
 		return false;
 
-	return !execute('flock -n ' + shellquote(LOCK) + ' true 2>/dev/null').success;
+	if (execute('flock -n ' + shellquote(LOCK) + ' true 2>/dev/null').success)
+		return false;
+
+	return runningTask() != null;
+}
+
+const ACTION_NAMES = {
+	check: 'проверка обновлений',
+	update: 'установка/обновление',
+	reinstall: 'переустановка',
+	auto: 'запуск по расписанию',
+	rollback: 'откат',
+	delete: 'удаление компонентов'
+};
+
+function busyMessage() {
+	let task = runningTask();
+	let name = task ? (ACTION_NAMES[task.action] ?? task.action) : null;
+
+	return name ? 'Уже выполняется: ' + name : 'Обновление или откат уже выполняется';
 }
 
 function background(args) {
-	if (isBusy())
+	if (isBusy()) {
+		journal('WARN', 'Запуск «' + args + '» отклонён: ' + busyMessage());
 		return {
 			success: false,
 			busy: true,
-			output: 'Обновление или откат уже выполняется'
+			output: busyMessage()
 		};
+	}
+
+	journal('INFO', 'Запрошено из LuCI: ' + args);
 
 	let result = execute(
-		'nohup ' + shellquote(UPDATER) + ' ' + args +
+		RUN_ENV + 'nohup ' + shellquote(UPDATER) + ' ' + args +
 		' >/dev/null 2>&1 </dev/null &'
 	);
+
+	if (!result.success)
+		journal('ERROR', 'Не удалось запустить «' + args + '»: ' +
+			(result.output || 'код ' + result.exit_code));
 
 	return result;
 }
@@ -220,6 +286,7 @@ const methods = {
 				hbbr_running: hbbrRunning,
 				running: hbbsRunning && hbbrRunning,
 				busy: isBusy(),
+				busy_action: runningTask()?.action ?? '',
 
 				last_check_time: stateValue(state, 'checked_at', 'Проверок пока нет'),
 				last_check_status: stateValue(state, 'status', 'unknown'),
@@ -277,11 +344,11 @@ const methods = {
 					return {
 						success: false,
 						busy: true,
-						output: 'Обновление или откат уже выполняется'
+						output: busyMessage()
 					};
 
 				let result = execute(
-					shellquote(UPDATER) + ' check 2>&1'
+					RUN_ENV + shellquote(UPDATER) + ' check 2>&1'
 				);
 
 				return {

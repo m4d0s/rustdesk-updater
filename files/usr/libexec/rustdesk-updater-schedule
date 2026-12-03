@@ -5,8 +5,11 @@ CRONTAB="/etc/crontabs/root"
 MARKER="# rustdesk-updater"
 LOCK="/var/lock/rustdesk-updater-schedule.lock"
 
+# Messages go to the add-on journal (shown in LuCI) and to syslog.
 log() {
-	logger -t rustdesk-updater-schedule "$*"
+	level="${2:-INFO}"
+	logger -t rustdesk-updater-schedule "$1"
+	/usr/libexec/rustdesk-updater journal "$level" schedule "$1" >/dev/null 2>&1
 }
 
 get_config() {
@@ -31,7 +34,7 @@ WEEKDAY="${WEEKDAY:-1}"
 
 case "$FREQUENCY" in
 	disabled|daily|weekly) ;;
-	*) log "Invalid frequency '$FREQUENCY', using daily"; FREQUENCY="daily" ;;
+	*) log "Неверная частота '$FREQUENCY', используется ежедневно" WARN; FREQUENCY="daily" ;;
 esac
 
 valid_number() {
@@ -41,9 +44,9 @@ valid_number() {
 	[ "$1" -ge "$2" ] && [ "$1" -le "$3" ]
 }
 
-valid_number "$HOUR" 0 23 || { log "Invalid hour '$HOUR', using 3"; HOUR=3; }
-valid_number "$MINUTE" 0 59 || { log "Invalid minute '$MINUTE', using 0"; MINUTE=0; }
-valid_number "$WEEKDAY" 1 7 || { log "Invalid weekday '$WEEKDAY', using 1"; WEEKDAY=1; }
+valid_number "$HOUR" 0 23 || { log "Неверный час '$HOUR', используется 3" WARN; HOUR=3; }
+valid_number "$MINUTE" 0 59 || { log "Неверная минута '$MINUTE', используется 0" WARN; MINUTE=0; }
+valid_number "$WEEKDAY" 1 7 || { log "Неверный день недели '$WEEKDAY', используется 1" WARN; WEEKDAY=1; }
 
 # Strip leading zeros so cron gets plain numbers.
 HOUR=$((HOUR + 0))
@@ -76,13 +79,19 @@ case "$FREQUENCY" in
 		;;
 esac
 
+case "$FREQUENCY" in
+	disabled) DESCRIPTION="проверка по расписанию отключена" ;;
+	daily) DESCRIPTION="ежедневно в $(printf '%02d:%02d' "$HOUR" "$MINUTE")" ;;
+	weekly) DESCRIPTION="еженедельно (день $WEEKDAY) в $(printf '%02d:%02d' "$HOUR" "$MINUTE")" ;;
+esac
+
 if [ -f "$CRONTAB" ] && cmp -s "$TMP" "$CRONTAB"; then
 	exit 0
 fi
 
 chmod 600 "$TMP" || exit 1
 mv -f "$TMP" "$CRONTAB" || {
-	log "Failed to install crontab"
+	log "Не удалось записать crontab" ERROR
 	exit 1
 }
 
@@ -90,11 +99,11 @@ trap - EXIT HUP INT TERM
 
 if [ -x /etc/init.d/cron ]; then
 	/etc/init.d/cron enabled || /etc/init.d/cron enable
-	/etc/init.d/cron restart || {
-		log "Failed to restart cron"
+	/etc/init.d/cron restart 9>&- || {
+		log "Не удалось перезапустить cron" ERROR
 		exit 1
 	}
 fi
 
-log "Schedule updated"
+log "Расписание обновлено: $DESCRIPTION"
 exit 0

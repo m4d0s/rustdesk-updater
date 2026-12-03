@@ -50,6 +50,14 @@ var callIsBusy = rpc.declare({
 });
 
 var VERSION_RE = /^\d+\.\d+\.\d+$/;
+var TASK_NAMES = {
+	check: _('проверка обновлений'),
+	update: _('установка/обновление'),
+	reinstall: _('переустановка'),
+	auto: _('запуск по расписанию'),
+	rollback: _('откат'),
+	delete: _('удаление компонентов')
+};
 var POLL_INTERVAL = 1500;
 /* Дольше максимального времени работы скрипта (загрузка до ~13 минут). */
 var POLL_TIMEOUT = 1200000;
@@ -228,6 +236,9 @@ function renderStatus(container, status) {
 	if (status.arch)
 		details.appendChild(statusLine(_('Сборка'), status.arch));
 	details.appendChild(statusLine(_('Результат'), status.last_check_message));
+	if (status.busy)
+		details.appendChild(statusLine(_('Выполняется'),
+			TASK_NAMES[status.busy_action] || _('задача обновления')));
 
 	boxEl.appendChild(details);
 
@@ -538,6 +549,11 @@ return view.extend({
 						return callStatus();
 					}).then(function(current) {
 						var elapsed = Date.now() - startedAt;
+
+						if (current) {
+							status = current;
+							drawStatus();
+						}
 
 						if (current && current.busy) {
 							if (elapsed >= POLL_TIMEOUT) {

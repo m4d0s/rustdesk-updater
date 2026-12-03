@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-rustdesk-updater
-PKG_VERSION:=1.3.3
+PKG_VERSION:=1.3.4
 PKG_RELEASE:=1
 
 PKG_MAINTAINER:=m4d0s
@@ -90,6 +90,7 @@ fi
 /etc/init.d/rpcd reload 2>/dev/null
 rm -f /tmp/luci-indexcache* 2>/dev/null
 rm -rf /tmp/luci-modulecache 2>/dev/null
+/usr/libexec/rustdesk-updater journal INFO package "Установлен пакет $(PKG_NAME) $(PKG_VERSION)-r$(PKG_RELEASE)" 2>/dev/null
 exit 0
 endef
 
@@ -98,6 +99,7 @@ define Package/$(PKG_NAME)/prerm
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 # Keep the schedule on upgrade; drop it only on real removal.
 [ "$${PKG_UPGRADE}" = "1" ] && exit 0
+/usr/libexec/rustdesk-updater journal INFO package "Пакет $(PKG_NAME) удаляется" 2>/dev/null
 /usr/libexec/rustdesk-updater-schedule remove
 /etc/init.d/rustdesk-updater disable
 exit 0

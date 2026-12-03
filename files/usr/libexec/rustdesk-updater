@@ -20,21 +20,26 @@ KEEP_LOGS=30
 # Free space required in the work directory (download + unpacked files), KiB.
 MIN_WORK_KB=40960
 
-umask 022
-mkdir -p "$ROOT" "$BACKUPS" "$LOGS" "$WORK" /var/lock || exit 1
+PIDFILE="/var/run/rustdesk-updater.pid"
 
-exec 9>"$LOCK"
-flock -n 9 || {
-	echo "Обновление или откат уже выполняется"
-	exit 1
-}
+# Longest time one task may run before the watchdog stops it, seconds.
+# A download may take up to ~12 minutes (curl --retry 2 --max-time 240).
+LIMIT_LONG=1080
+LIMIT_SHORT=300
+
+ACTION="${1:-}"
+SOURCE="${RUSTDESK_UPDATER_SOURCE:-shell}"
+STARTED_AT=""
+WATCHDOG=""
+FAILED=0
+
+umask 022
+mkdir -p "$ROOT" "$BACKUPS" "$LOGS" "$WORK" /var/lock /var/run || exit 1
 
 cleanup() {
 	rm -f "$WORK"/*.zip "$WORK/hbbs" "$WORK/hbbr" "$WORK/release.json" 2>/dev/null
 	[ -n "$STAGE" ] && rm -rf "$STAGE"
 }
-trap cleanup EXIT
-trap 'exit 130' HUP INT TERM
 
 CURRENT=""
 RELAY=""
@@ -47,6 +52,8 @@ ASSET=""
 ARCH=""
 STAGE=""
 
+# Every part of the add-on (this script, the LuCI backend, the schedule
+# and the package scripts) writes to this one daily journal.
 log() {
 	local level="${1:-INFO}"
 	local func="${2:-}"
@@ -57,10 +64,191 @@ log() {
 	echo "$line"
 }
 
+action_name() {
+	case "$1" in
+		check) echo "проверка обновлений" ;;
+		update) echo "установка/обновление" ;;
+		reinstall) echo "переустановка" ;;
+		auto) echo "запуск по расписанию" ;;
+		rollback) echo "откат" ;;
+		delete) echo "удаление компонентов" ;;
+		*) echo "${1:-?}" ;;
+	esac
+}
+
+source_name() {
+	case "$1" in
+		luci) echo "LuCI" ;;
+		cron) echo "расписание" ;;
+		*) echo "командная строка" ;;
+	esac
+}
+
+# Runs a command with a time limit when busybox has "timeout".
+if command -v timeout >/dev/null 2>&1; then
+	run_limited() {
+		local limit="$1"
+		shift
+		timeout "$limit" "$@"
+	}
+else
+	run_limited() {
+		shift
+		"$@"
+	}
+fi
+
+# Prints the PIDs whose parent is $1.
+children_of() {
+	local st pid ppid rest
+	for st in /proc/[0-9]*/stat; do
+		read -r pid _ _ ppid rest 2>/dev/null < "$st" || continue
+		[ "$ppid" = "$1" ] && echo "$pid"
+	done
+}
+
+# True if $1 is the PID of another running updater task.
+updater_alive() {
+	local pid="$1"
+
+	case "$pid" in
+		''|*[!0-9]*) return 1 ;;
+	esac
+	[ "$pid" != "$$" ] || return 1
+
+	tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null |
+		grep -q 'libexec/rustdesk-updater '
+}
+
+# Lists the processes that keep the lock file open, as comm(pid).
+lock_holders() {
+	local d fd name
+
+	for d in /proc/[0-9]*; do
+		for fd in "$d"/fd/*; do
+			case "$(readlink "$fd" 2>/dev/null)" in
+				*/rustdesk-updater.lock)
+					name="$(cat "$d/comm" 2>/dev/null)"
+					echo "${name:-?}(${d#/proc/})"
+					break
+					;;
+			esac
+		done
+	done
+}
+
+# Takes the task lock: a flock on fd 9, released when the process exits.
+# A lock that is held although no updater task runs (the descriptor
+# leaked into another process) is recreated instead of blocking every
+# task, and the UI, forever.
+acquire_lock() {
+	local pid act holders
+
+	exec 9>>"$LOCK" || return 1
+	flock -n 9 && return 0
+
+	# Another task may have taken the lock a moment ago and not yet
+	# written its PID: give it time before calling the lock stale.
+	sleep 2
+	flock -n 9 && return 0
+
+	read -r pid act 2>/dev/null < "$PIDFILE"
+	if updater_alive "$pid"; then
+		log WARN lock "Отклонено: $(action_name "$ACTION") ($(source_name "$SOURCE")); уже выполняется $(action_name "$act") (PID $pid)"
+		echo "Уже выполняется: $(action_name "$act")"
+		return 1
+	fi
+
+	exec 9>&-
+	holders="$(lock_holders | tr '\n' ' ')"
+	log WARN lock "Блокировка занята, но задача обновления не запущена (держат: ${holders:-неизвестно}). Блокировка пересоздаётся"
+	rm -f "$LOCK"
+	exec 9>"$LOCK" && flock -n 9 && return 0
+
+	log ERROR lock "Не удалось захватить блокировку"
+	echo "Не удалось захватить блокировку"
+	return 1
+}
+
+# Stops the task (and whatever it waits for) if it runs longer than $1
+# seconds, so a hung step ends with an error in the journal instead of
+# keeping the UI busy forever.
+start_watchdog() {
+	local limit="$1" parent="$$"
+
+	(
+		trap - EXIT HUP INT TERM
+		exec 9>&-
+		read -r self rest < /proc/self/stat
+		sleep "$limit"
+		log ERROR watchdog "Задача «$(action_name "$ACTION")» не завершилась за $limit с; прерываю её"
+		for p in $(children_of "$parent"); do
+			[ "$p" = "$self" ] || kill -TERM "$p" 2>/dev/null
+		done
+		kill -TERM "$parent" 2>/dev/null
+		sleep 10
+		[ -d "/proc/$parent" ] || exit 0
+		for p in $(children_of "$parent"); do
+			[ "$p" = "$self" ] || kill -KILL "$p" 2>/dev/null
+		done
+		sleep 5
+		[ -d "/proc/$parent" ] || exit 0
+		log ERROR watchdog "Задача не ответила на TERM; принудительное завершение"
+		kill -KILL "$parent" 2>/dev/null
+		write_state "error" "Задача «$(action_name "$ACTION")» зависла и была прервана; см. журнал"
+	) </dev/null >/dev/null 2>&1 &
+	WATCHDOG=$!
+}
+
+stop_watchdog() {
+	local p
+
+	[ -n "$WATCHDOG" ] || return 0
+	for p in $(children_of "$WATCHDOG"); do
+		kill "$p" 2>/dev/null
+	done
+	kill "$WATCHDOG" 2>/dev/null
+	WATCHDOG=""
+}
+
+on_signal() {
+	trap '' HUP INT TERM
+	log ERROR main "Задача прервана сигналом $1"
+	FAILED=1
+	write_state "error" "Задача «$(action_name "$ACTION")» прервана (сигнал $1); см. журнал"
+	exit 130
+}
+
+on_exit() {
+	local rc=$? pid act
+
+	trap '' HUP INT TERM
+	cleanup
+	stop_watchdog
+
+	[ -n "$STARTED_AT" ] || return 0
+
+	# Every failed task leaves an error state and a journal line, even
+	# when the step that failed did not report it itself.
+	if [ "$rc" -ne 0 ] && [ "$FAILED" != "1" ]; then
+		log ERROR main "Задача завершилась с ошибкой без описания (код $rc)"
+		write_state "error" "Задача «$(action_name "$ACTION")» завершилась с ошибкой (код $rc); см. журнал"
+	fi
+
+	if [ "$rc" -eq 0 ]; then
+		log INFO main "=== Завершено: $(action_name "$ACTION"), $(($(date +%s) - STARTED_AT)) с ==="
+	else
+		log ERROR main "=== Завершено с ошибкой (код $rc): $(action_name "$ACTION"), $(($(date +%s) - STARTED_AT)) с ==="
+	fi
+
+	read -r pid act 2>/dev/null < "$PIDFILE"
+	[ "$pid" = "$$" ] && rm -f "$PIDFILE"
+}
+
 # Prints X.Y.Z from "hbbs 1.1.14" (a "-N" build suffix is dropped).
 get_version() {
 	[ -x "$1" ] || return 1
-	"$1" --version 2>&1 | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1
+	run_limited 15 "$1" --version 2>&1 </dev/null 9>&- | head -n 1 | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1
 }
 
 valid_version() {
@@ -104,6 +292,7 @@ write_state() {
 }
 
 fail() {
+	FAILED=1
 	log ERROR fail "ОШИБКА: $*"
 	write_state "error" "$*" || log ERROR fail "Не удалось записать состояние"
 	return 1
@@ -412,27 +601,64 @@ any_running() {
 	pidof hbbs >/dev/null 2>&1 || pidof hbbr >/dev/null 2>&1
 }
 
-stop_rustdesk() {
+wait_stopped() {
 	local i=0
 
-	any_running || return 0
-
-	[ -x "$INIT" ] && "$INIT" stop
-
-	while [ "$i" -lt 30 ]; do
+	while [ "$i" -lt "$1" ]; do
 		any_running || return 0
 		sleep 1
 		i=$((i + 1))
 	done
 
+	! any_running
+}
+
+# Stops hbbs and hbbr: through the service first, then with signals if
+# they are still running (not started by the service, or it hung).
+# The init script never gets fd 9, so nothing it starts keeps the lock.
+stop_rustdesk() {
+	local pids
+
+	any_running || return 0
+
+	if [ -x "$INIT" ]; then
+		log INFO stop_rustdesk "Остановка службы RustDesk Server"
+		run_limited 60 "$INIT" stop </dev/null >/dev/null 2>&1 9>&- ||
+			log WARN stop_rustdesk "Команда $INIT stop завершилась с ошибкой"
+		wait_stopped 20 && return 0
+	else
+		log WARN stop_rustdesk "$INIT не найден; останавливаю процессы напрямую"
+	fi
+
+	pids="$(pidof hbbs hbbr)"
+	log WARN stop_rustdesk "Процессы не остановились через службу (PID $pids); отправляю TERM"
+	# shellcheck disable=SC2086
+	[ -n "$pids" ] && kill -TERM $pids 2>/dev/null
+	wait_stopped 10 && return 0
+
+	pids="$(pidof hbbs hbbr)"
+	log WARN stop_rustdesk "Процессы не завершились (PID $pids); отправляю KILL"
+	# shellcheck disable=SC2086
+	[ -n "$pids" ] && kill -KILL $pids 2>/dev/null
+	wait_stopped 5 && return 0
+
+	log ERROR stop_rustdesk "Процессы hbbs/hbbr не остановились (PID $(pidof hbbs hbbr))"
 	return 1
 }
 
 start_rustdesk() {
 	local i=0
 
-	[ -x "$INIT" ] || return 1
-	"$INIT" start || return 1
+	if [ ! -x "$INIT" ]; then
+		log WARN start_rustdesk "$INIT не найден; служба не запускается"
+		return 1
+	fi
+
+	log INFO start_rustdesk "Запуск службы RustDesk Server"
+	run_limited 60 "$INIT" start </dev/null >/dev/null 2>&1 9>&- || {
+		log WARN start_rustdesk "Команда $INIT start завершилась с ошибкой"
+		return 1
+	}
 
 	# Give procd a moment to spawn both daemons.
 	while [ "$i" -lt 10 ]; do
@@ -804,8 +1030,15 @@ do_delete() {
 	read_installed_versions || rc=$?
 
 	if [ "$rc" -eq 2 ]; then
-		stop_rustdesk >/dev/null 2>&1
-		rm -f "$BIN_DIR/hbbs" "$BIN_DIR/hbbr"
+		if any_binary_present; then
+			log WARN do_delete "Найден только один из бинарников hbbs/hbbr; удаляю его"
+			stop_rustdesk || log WARN do_delete "Процессы не остановлены; файл удаляется всё равно"
+			rm -f "$BIN_DIR/hbbs" "$BIN_DIR/hbbr"
+		fi
+		if any_binary_present; then
+			fail "Не удалось удалить $BIN_DIR/hbbs или $BIN_DIR/hbbr"
+			return 1
+		fi
 		write_state "not_installed" "Компоненты уже удалены"
 		log INFO do_delete "Компоненты уже удалены"
 		return 0
@@ -818,7 +1051,10 @@ do_delete() {
 		RELAY=""
 	elif [ "$rc" -eq 0 ]; then
 		log INFO do_delete "Удаление компонентов версии $CURRENT"
-		save_current_backup "Удаление компонентов версии $CURRENT" || return 1
+		if ! save_current_backup "Удаление компонентов версии $CURRENT"; then
+			[ "$FAILED" = "1" ] || fail "Не удалось создать резервную копию; удаление отменено"
+			return 1
+		fi
 	else
 		return 1
 	fi
@@ -828,10 +1064,11 @@ do_delete() {
 		return 1
 	fi
 
-	rm -f "$BIN_DIR/hbbs" "$BIN_DIR/hbbr" || {
-		fail "Не удалось удалить бинарники"
+	rm -f "$BIN_DIR/hbbs" "$BIN_DIR/hbbr"
+	if any_binary_present; then
+		fail "Не удалось удалить бинарники из $BIN_DIR"
 		return 1
-	}
+	fi
 
 	if [ -n "$CURRENT" ]; then
 		write_state "deleted" "Компоненты версии $CURRENT удалены (резервная копия сохранена)"
@@ -844,9 +1081,58 @@ do_delete() {
 	return 0
 }
 
+# "journal LEVEL SOURCE MESSAGE" adds a line to the journal for the other
+# parts of the add-on. It does not take the lock.
+if [ "$ACTION" = "journal" ]; then
+	shift
+	level="${1:-INFO}"
+	src="${2:-}"
+	shift 2 2>/dev/null
+	case "$level" in
+		INFO|WARN|ERROR) ;;
+		*) level="INFO" ;;
+	esac
+	log "$level" "$src" "$*" >/dev/null
+	exit 0
+fi
+
+case "$ACTION" in
+	check|update|reinstall|auto|delete) ;;
+	rollback)
+		if [ -z "$2" ]; then
+			echo "Укажи версию для отката"
+			exit 2
+		fi
+		;;
+	*)
+		echo "Использование: $0 {check|update|reinstall|auto|rollback X.Y.Z|delete|journal LEVEL SOURCE MESSAGE}"
+		exit 2
+		;;
+esac
+
+# Errors of the shell and of the tools go to the journal as well, unless
+# someone runs the script in a terminal.
+[ -t 2 ] || exec 2>>"$LOG"
+
+acquire_lock || exit 1
+
+trap on_exit EXIT
+trap 'on_signal HUP' HUP
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+
+printf '%s %s\n' "$$" "$ACTION" > "$PIDFILE"
+STARTED_AT="$(date +%s)"
+log INFO main "=== Запуск: $(action_name "$ACTION")${2:+ $2} ($(source_name "$SOURCE"), PID $$) ==="
+
+case "$ACTION" in
+	update|reinstall|auto) start_watchdog "$LIMIT_LONG" ;;
+	*) start_watchdog "$LIMIT_SHORT" ;;
+esac
+
 prune_logs
 
-case "$1" in
+case "$ACTION" in
 	check)
 		do_check
 		;;
@@ -860,18 +1146,9 @@ case "$1" in
 		do_auto
 		;;
 	rollback)
-		if [ -n "$2" ]; then
-			do_rollback "$2"
-		else
-			echo "Укажи версию для отката"
-			exit 2
-		fi
+		do_rollback "$2"
 		;;
 	delete)
 		do_delete
-		;;
-	*)
-		echo "Использование: $0 {check|update|reinstall|auto|rollback X.Y.Z|delete}"
-		exit 2
 		;;
 esac
