@@ -1,0 +1,24 @@
+#!/bin/sh
+# Test double for curl: serves the GitHub API answer and release archives
+# from /opt/fixtures. /opt/fixtures/curl-fail makes every call fail,
+# /opt/fixtures/curl-delay holds a delay in seconds.
+out=""
+url=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-o) out="$2"; shift ;;
+		-H|--connect-timeout|--max-time|--retry) shift ;;
+		http*) url="$1" ;;
+	esac
+	shift
+done
+echo "$(date '+%H:%M:%S') curl $url" >> /opt/fixtures/curl.log
+[ -f /opt/fixtures/curl-delay ] && sleep "$(cat /opt/fixtures/curl-delay)"
+[ -f /opt/fixtures/curl-fail ] && { echo "curl: (6) Could not resolve host" >&2; exit 6; }
+case "$url" in
+	https://api.github.com/*) src=/opt/fixtures/release.json ;;
+	*/download/*) src="/opt/fixtures/$(echo "$url" | awk -F/ '{print $(NF-1) "-" $NF}')" ;;
+	*) exit 22 ;;
+esac
+[ -f "$src" ] || { echo "curl: (22) 404 $url" >&2; exit 22; }
+if [ -n "$out" ]; then cp "$src" "$out"; else cat "$src"; fi

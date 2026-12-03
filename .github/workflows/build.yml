@@ -35,7 +35,8 @@ jobs:
             files/usr/libexec/rustdesk-updater-auto \
             files/usr/libexec/rustdesk-updater-schedule \
             files/etc/init.d/rustdesk-updater \
-            files/etc/uci-defaults/90-luci-rustdesk-updater
+            files/etc/uci-defaults/90-luci-rustdesk-updater \
+            tests/e2e/*.sh tests/e2e/curl.mock
 
       - name: JavaScript syntax
         run: |
@@ -162,6 +163,47 @@ jobs:
           name: ${{ steps.out.outputs.name }}
           path: dist/*
 
+  # End-to-end test on a real OpenWrt userspace in Docker: every backend
+  # action through ubus, then every button of the LuCI page in a browser.
+  e2e:
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['24.10', '25.12']
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tools for the container (static jq, busybox for unzip)
+        run: |
+          set -e
+          mkdir -p /tmp/tools
+          curl -fsSL -o /tmp/tools/jq https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64
+          sudo apt-get update -qq
+          apt-get download busybox-static
+          dpkg-deb -x busybox-static_*.deb /tmp/bb
+          cp /tmp/bb/usr/bin/busybox /tmp/tools/busybox
+          chmod +x /tmp/tools/*
+
+      - name: Playwright
+        working-directory: tests/e2e
+        run: |
+          npm install --no-save --no-package-lock playwright@1.49.1
+          npx playwright install --with-deps chromium
+
+      - name: Run
+        run: |
+          docker pull -q openwrt/rootfs:x86-64-openwrt-${{ matrix.release }}
+          sh tests/e2e/run.sh openwrt/rootfs:x86-64-openwrt-${{ matrix.release }} /tmp/tools /tmp/shots
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e-screenshots-${{ matrix.release }}
+          path: /tmp/shots
+          if-no-files-found: ignore
+
   # Releases are produced by the workflow itself:
   #  - push to the default branch with a new PKG_VERSION/PKG_RELEASE
   #    -> published release "v<version>" (latest), tag created automatically;
@@ -171,7 +213,7 @@ jobs:
   #  - "Run workflow" (workflow_dispatch) with "prerelease" ticked
   #    -> prerelease "v<version>-pre.<run number>" from the chosen branch.
   release:
-    needs: build
+    needs: [build, e2e]
     if: >-
       (github.event_name == 'push' &&
         (github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch)) ||
